@@ -150,6 +150,13 @@
     # to localhost only, Caddy is the one client. The admin page stays OFF:
     # no ADMIN_TOKEN is set on purpose.
     #
+    # Sign-ups and invitations of new addresses are OFF: Vaultwarden's
+    # default lets anyone on the internet register, and any user invite any
+    # address. Existing accounts can still be added to organizations. To add
+    # a person, set vaultwarden_signups_allowed (host vars) to true for one
+    # deploy, let them register, and set it back. post_tasks checks the
+    # running server agrees.
+    #
     # SSL_CERT_FILE points it at the HOST's CA bundle, which Ubuntu keeps
     # patched (the Oct 2026 eMudhra distrust), instead of the image's own copy.
     # A single-file mount, so host CA updates apply on the next restart.
@@ -162,6 +169,8 @@
         rc_environment:
           WEBSOCKET_ENABLED: "true"
           SSL_CERT_FILE: /etc/ssl/host-ca-certificates.crt
+          SIGNUPS_ALLOWED: "{{ (vaultwarden_signups_allowed | default(false) | bool) | string | lower }}"
+          INVITATIONS_ALLOWED: "{{ (vaultwarden_signups_allowed | default(false) | bool) | string | lower }}"
         rc_volumes:
           - ["{{ vaultwarden_data }}", "/data"]
           - ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/host-ca-certificates.crt:ro"]
@@ -171,7 +180,15 @@
     # docs.example.com. Was a pod; Podman 4.9 cannot express Quadlet pods, so
     # the database owns a shared network and the app reaches it by name. Same
     # database volume, same uploads dir, same secrets (now
-    # in the vault), same port for Caddy. Anonymous notes stay ON on purpose.
+    # in the vault), same port for Caddy.
+    #
+    # Closed to strangers: no guest notes, no registration, uploads only when
+    # signed in. Notes made as a guest before that keep working: they have no
+    # owner and the permission "freely", which both the server and the editor
+    # let anyone with the link view and edit, whatever these settings say.
+    # Accounts are created on the server, so registration never has to open
+    # (it prompts for the password):
+    #   podman exec -it hedgedoc bin/manage_users --add <email>
     #
     # The database image floats on 16-alpine: Postgres patch releases within
     # 16 are drop-in. A move to 17 needs a dump and restore, by hand.
@@ -204,7 +221,12 @@
           CMD_DOMAIN: "{{ hedgedoc_domain }}"
           CMD_URL_ADDPORT: "false"
           CMD_PROTOCOL_USESSL: "true"
-          CMD_ALLOW_ANONYMOUS: "true"
+          CMD_ALLOW_ANONYMOUS: "false"
+          CMD_ALLOW_ANONYMOUS_EDITS: "false"
+          CMD_ALLOW_EMAIL_REGISTER: "false"
+          # Explicit: unset, it follows the two anonymous settings, and one
+          # of them flipped back on would reopen uploads to everyone.
+          CMD_ENABLE_UPLOADS: registered
           CMD_DB_DIALECT: postgres
           CMD_DB_HOST: hedgedoc-db
           CMD_DB_PORT: "5432"
@@ -679,3 +701,42 @@
       failed_when: not ansible_check_mode and renovate_timer_enable.failed
       when: vault_renovate_github_token is defined
       tags: [renovate]
+
+    # Last, so a failure here never skips the tasks above. Sign-ups must be
+    # what vaultwarden_signups_allowed says, and the environment is not the
+    # last word: a config.json in the data dir (written by the admin page, if
+    # it was ever on) overrides it. So ask the running server.
+    # Not in --check: a dry run comes before the new environment is deployed.
+    # Not in the weekly update run (update_run_deploying): a policy check must
+    # never roll back a healthy version. Manual converges catch it, and the
+    # update checklist checks it every round.
+    - name: Ask Vaultwarden whether it accepts new accounts
+      ansible.builtin.uri:
+        url: "http://127.0.0.1:{{ vaultwarden_port | split(':') | last }}/api/config"
+        # Parsed below rather than relying on the response's content type.
+        return_content: true
+        # A server that accepts connections but hangs should not hold the run
+        # for the module's 30 s per attempt.
+        timeout: 5
+      register: vaultwarden_config
+      # Right after a restart it needs a few seconds.
+      until: vaultwarden_config.status == 200
+      retries: 30
+      delay: 2
+      when: not ansible_check_mode and not (update_run_deploying | default(false) | bool)
+      tags: [vaultwarden]
+
+    - name: Check that Vaultwarden's sign-ups are as configured
+      ansible.builtin.assert:
+        that: >-
+          ((vaultwarden_config.content | from_json).settings.disableUserRegistration | default(false))
+          != (vaultwarden_signups_allowed | default(false) | bool)
+        fail_msg: >-
+          Vaultwarden reports sign-ups {{ 'closed' if (vaultwarden_config.content | from_json).settings.disableUserRegistration | default(false) else 'OPEN' }},
+          but vaultwarden_signups_allowed is {{ (vaultwarden_signups_allowed | default(false) | bool) | string | lower }}.
+          Something overrides SIGNUPS_ALLOWED: look for signups_allowed or
+          signups_domains_whitelist in {{ vaultwarden_data }}/config.json (left by
+          the admin page), or SIGNUPS_DOMAINS_WHITELIST in the environment.
+        quiet: true
+      when: vaultwarden_config is not skipped
+      tags: [vaultwarden]

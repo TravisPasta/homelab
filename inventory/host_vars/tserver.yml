@@ -82,6 +82,9 @@ update_run_schedule: "Mon *-*-* 05:15:00"
 # the web vault refuses to work over plain http from the LAN anyway.
 vaultwarden_port: "127.0.0.1:8080"
 vaultwarden_data: "{{ data_root }}/vaultwarden-data"
+# New accounts (sign-ups, and invitations of new addresses). Off; true only
+# for the one deploy that lets a new person register.
+vaultwarden_signups_allowed: false
 
 # --- HedgeDoc -----------------------------------------------------------------
 # Localhost only: Caddy (docs.example.com -> 127.0.0.1:13000) is its one client.

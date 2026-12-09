@@ -124,6 +124,7 @@ Single service: `--tags <name>`. Groups: `--tags website` / `--tags media`.
       notes for database migrations, then merge
 - [ ] <https://bitwarden.example.com/alive> → 200, a client syncs
 - [ ] Admin page stays off — no `ADMIN_TOKEN` in `site.yml`
+- [ ] Sign-ups stay closed: `curl -s https://bitwarden.example.com/api/config | jq .settings.disableUserRegistration` → `true`
 
 # Notes
 
@@ -133,8 +134,12 @@ Single service: `--tags <name>`. Groups: `--tags website` / `--tags media`.
       `hedgedoc-db-data` volume with both containers stopped, health check on
       `/status` and the app's own version, automatic rollback). A minor
       release is a `needs-review` PR: read its notes for migrations, then merge
-- [ ] <https://docs.example.com/status> → 200, an existing note opens,
-      a new anonymous note can be created
+- [ ] <https://docs.example.com/status> → 200, an existing guest note
+      (permission "Freely") opens and can be edited without signing in.
+      Any note set to Freely stays editable by guests; Editable and Locked
+      ones are read-only to them, Limited, Protected and Private do not open
+- [ ] Still closed to strangers: the start page offers no "New guest note"
+      and the sign-in dialog no "Register"
 - [ ] Postgres stays on `16-alpine`; a move to 17 is a dump and restore by hand
 
 ## couchdb

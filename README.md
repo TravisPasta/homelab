@@ -61,8 +61,8 @@ How a new version reaches the server:
 |---|---|
 | Website | Built on the server from a pinned git tag of its repository ([`image_build`](roles/image_build)) |
 | Immich | Photos; four units on one network, database and Valkey pinned by digest |
-| Vaultwarden | Passwords; localhost only, behind Caddy |
-| HedgeDoc + Postgres | Notes; the app restarts with its database |
+| Vaultwarden | Passwords; localhost only, behind Caddy; admin page and sign-ups off, the latter checked against the running server on every manual converge |
+| HedgeDoc + Postgres | Notes; the app restarts with its database; no guest notes or registration, accounts are created on the server |
 | CouchDB | Obsidian sync (end-to-end encrypted); set up by [`couchdb_livesync`](roles/couchdb_livesync) |
 | Jellyfin | Media |
 | Home Assistant | Rootless with host networking and only the Zigbee device passed in |

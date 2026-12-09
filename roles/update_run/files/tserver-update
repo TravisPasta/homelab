@@ -116,7 +116,8 @@ ansible_run() {
 		-l "$HOST_LABEL" -e ansible_connection=local \
 		-e "ansible_python_interpreter=$VENV/bin/python" \
 		-e "@$PLACEHOLDERS_YML" -e "@$SECRETS_YML" \
-		-e "update_run_placeholder=$PLACEHOLDER" "$@"
+		-e "update_run_placeholder=$PLACEHOLDER" \
+		-e update_run_deploying=true "$@"
 }
 
 deploy() {
