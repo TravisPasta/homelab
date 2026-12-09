@@ -1,0 +1,9 @@
+# Scripts and units that are copied to the Linux server as they are: keep LF
+# even in a Windows checkout, or bash fails on the carriage returns.
+files/backup/** text eol=lf
+roles/update_run/files/** text eol=lf
+files/homeassistant/** text eol=lf
+roles/monitoring/files/** text eol=lf
+files/monitoring/** text eol=lf
+files/monitoring-root/** text eol=lf
+roles/ddns/files/** text eol=lf

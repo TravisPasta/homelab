@@ -1,0 +1,14 @@
+[Unit]
+Description=Run the tserver backup every second day
+
+[Timer]
+# Every odd day of the month at 03:30: after Immich's own 02:00 database
+# export, before anyone is up. (After the 31st it runs on the 1st as well,
+# so twice in a row a few times a year.)
+OnCalendar=*-*-01/2 03:30
+RandomizedDelaySec=15m
+# A night missed while the server was off is made up at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

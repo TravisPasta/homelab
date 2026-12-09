@@ -1,0 +1,12 @@
+[Unit]
+Description=restic backup of tserver (see /etc/tserver-backup/backup.conf)
+# Both drives must be there; tserver-backup checks again and refuses otherwise.
+RequiresMountsFor=/mnt/backup /mnt/media
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tserver-backup
+Nice=19
+IOSchedulingClass=idle
+# The very first run copies ~625 GB; later runs take minutes.
+TimeoutStartSec=18h

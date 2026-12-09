@@ -1,0 +1,43 @@
+---
+# ============================================================================
+#  Monitoring: Prometheus, Alertmanager, Grafana, Loki, Alloy and three
+#  exporters, all rootless on the host network. See files/monitoring/ for the
+#  configs and alert rules. Versions are in versions.yml.
+#
+#  Everything listens on 127.0.0.1 except Grafana, which is reachable from
+#  the LAN and WireGuard only: the router forwards nothing to it and ufw
+#  admits only those two subnets. Grafana's own login is the last layer.
+# ============================================================================
+
+monitoring_grafana_port: "3000"
+monitoring_grafana_root_url: "http://10.8.0.1:{{ monitoring_grafana_port }}/"
+monitoring_prometheus_port: "9090"
+monitoring_alertmanager_port: "9093"
+monitoring_loki_port: "3100"
+# Loki's gRPC port; nothing talks to it, but it must bind somewhere.
+monitoring_loki_grpc_port: "9095"
+monitoring_alloy_port: "12345"
+monitoring_node_exporter_port: "9100"
+monitoring_blackbox_port: "9115"
+monitoring_podman_exporter_port: "9882"
+
+# 180 days of metrics, but never more than this on disk (the SSD).
+monitoring_prometheus_retention: "180d"
+monitoring_prometheus_retention_size: "20GB"
+# 90 days of logs.
+monitoring_loki_retention: "2160h"
+
+# Filesystems that must be mounted and are checked for space. The external
+# drives' mountpoints come from the storage profile.
+monitoring_mountpoints: "{{ ['/', '/boot'] + ([media_root, media_root_secondary] if has_external_drives else []) }}"
+
+# Public URLs checked over HTTPS (status and certificate). Any status in
+# monitoring_probe_ok_codes counts as up; redirects are not followed.
+monitoring_probe_urls: []
+monitoring_probe_ok_codes: [200, 301, 302, 401]
+
+# tserver-metrics writes its .prom files here; the root SMART timer writes
+# to monitoring_textfile_root_dir (files/monitoring-root).
+monitoring_textfile_dir: "{{ ansible_facts.env.HOME }}/.local/state/tserver-metrics"
+monitoring_textfile_root_dir: /var/lib/node-exporter-textfile
+monitoring_dashboards_dir: "{{ ansible_facts.env.HOME }}/.config/homelab/grafana-dashboards"

@@ -1,0 +1,49 @@
+#!/bin/sh
+# Validates the staged renovate.json with Renovate's own validator, the
+# version tserver runs (renovate_version in versions.yml). An invalid
+# renovate.json stops Renovate entirely: no PRs, no merges, and nothing
+# notices, because it still exits 0. CI checks it too; this catches it
+# before the commit.
+#
+# Enable once per clone:  git config core.hooksPath .githooks
+# Skip once:              git commit --no-verify
+# Needs podman or docker; the image (~1.5 GB) is pulled on first use.
+set -eu
+
+# Only when renovate.json or the Renovate version changes.
+git diff --cached --quiet -- renovate.json group_vars/all/versions.yml && exit 0
+
+if command -v podman >/dev/null 2>&1; then
+	engine=podman
+elif command -v docker >/dev/null 2>&1; then
+	engine=docker
+else
+	echo "pre-commit: podman or docker is needed to validate renovate.json (skip with --no-verify)" >&2
+	exit 1
+fi
+
+version=$(git show :group_vars/all/versions.yml | sed -n 's/^renovate_version: "\(.*\)"$/\1/p')
+if [ -z "$version" ]; then
+	echo "pre-commit: renovate_version not found in the staged versions.yml" >&2
+	exit 1
+fi
+
+# The staged content, not the working tree: that is what gets committed.
+dir=$(mktemp -d)
+trap 'rm -rf "$dir"' EXIT
+git show :renovate.json >"$dir/renovate.json"
+# The image runs as uid 12021, which must be able to read it.
+chmod 755 "$dir"
+chmod 644 "$dir/renovate.json"
+
+echo "pre-commit: validating renovate.json with Renovate $version"
+# Without a file argument it validates renovate.json as repository config
+# (with one, as global config, which allows other options). --strict also
+# fails on options that need migrating.
+if ! out=$("$engine" run --rm -v "$dir:/usr/src/app:ro,Z" -w /usr/src/app \
+	--entrypoint renovate-config-validator \
+	"docker.io/renovate/renovate:$version" --strict 2>&1); then
+	printf '%s\n' "$out" >&2
+	echo "pre-commit: renovate.json is invalid; Renovate would stop until it is fixed" >&2
+	exit 1
+fi

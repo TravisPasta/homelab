@@ -1,0 +1,72 @@
+# Managed by Ansible (files/monitoring/prometheus.yml.j2). Mounted read-only
+# into the prometheus container. Every target listens on 127.0.0.1 of the
+# host; all monitoring containers share the host network.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["127.0.0.1:{{ monitoring_alertmanager_port }}"]
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_prometheus_port }}"]
+
+  - job_name: alertmanager
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_alertmanager_port }}"]
+
+  - job_name: loki
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_loki_port }}"]
+
+  - job_name: alloy
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_alloy_port }}"]
+
+  # The host. instance is set to the host's name so dashboards and alerts
+  # read "tserver", not "127.0.0.1:9100".
+  - job_name: node
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_node_exporter_port }}"]
+        labels:
+          instance: "{{ inventory_hostname }}"
+
+  # Rootless containers, from the podman socket.
+  - job_name: podman
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_podman_exporter_port }}"]
+        labels:
+          instance: "{{ inventory_hostname }}"
+
+  - job_name: blackbox
+    static_configs:
+      - targets: ["127.0.0.1:{{ monitoring_blackbox_port }}"]
+
+  # HTTPS checks of the public vhosts, through blackbox_exporter.
+  - job_name: probe-https
+    scrape_interval: 60s
+    scrape_timeout: 15s
+    metrics_path: /probe
+    params:
+      module: [https_up]
+    static_configs:
+      - targets:
+{% for url in monitoring_probe_urls %}
+          - "{{ url }}"
+{% else %}
+          []
+{% endfor %}
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: "127.0.0.1:{{ monitoring_blackbox_port }}"

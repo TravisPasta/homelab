@@ -1,0 +1,216 @@
+---
+- name: Validate rootless container inputs
+  ansible.builtin.assert:
+    that:
+      - rc_state in ['running', 'stopped', 'absent']
+      - rc_state == 'absent' or rc_image is defined
+      - rc_environment.keys() | intersect(rc_secret_environment.keys()) | length == 0
+    fail_msg: >-
+      rc_state must be running, stopped or absent; rc_image is required unless
+      state is absent; and plain and secret environment keys must not overlap.
+
+# The server-side update run (roles/update_run, tserver-update) fills every
+# vault value it lacks with a placeholder (update_run_placeholder in
+# group_vars/all/update_run.yml). Its own check only finds it in
+# deployed files, after the container has already started with it -- as a
+# password, a publicly known one. Refuse before anything is written instead,
+# which also stops the update run's dry run (--check) with nothing touched.
+# Anywhere in a value, not just a whole one (a password inside a URL).
+- name: Refuse secrets the server does not have
+  ansible.builtin.assert:
+    that:
+      - rc_secret_environment.values() | map('string')
+        | select('search', update_run_placeholder | regex_escape) | list | length == 0
+    fail_msg: >-
+      A secret of {{ rc_name }} is the update run's placeholder: the server's
+      ansible-secrets.yml lacks it. Add it to update_run_ansible_secrets and
+      deploy --tags update-run from the desktop.
+    quiet: true
+  when: rc_state != 'absent'
+
+# The same for the config files, rendered here only to be searched. Nothing
+# of their content is printed: a failed assert shows the expression, not the
+# values.
+- name: Refuse config files with secrets the server does not have
+  ansible.builtin.assert:
+    that:
+      - update_run_placeholder not in lookup('ansible.builtin.template', item.src)
+    fail_msg: >-
+      {{ item.dest }} would contain the update run's placeholder: the server's
+      ansible-secrets.yml lacks a secret it uses. Add it to
+      update_run_ansible_secrets and deploy --tags update-run from the desktop.
+    quiet: true
+  loop: "{{ rc_config_files + rc_secret_config_files }}"
+  loop_control:
+    label: "{{ item.dest }}"
+  when: rc_state != 'absent'
+
+# --- Removal ---------------------------------------------------------------
+
+- name: Remove rootless container
+  when: rc_state == 'absent'
+  block:
+    - name: Stop the unit
+      ansible.builtin.systemd_service:
+        unit: "{{ rc_name }}.service"
+        state: stopped
+        scope: user
+      failed_when: false
+
+    - name: Remove the Quadlet file and its env file
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ rc_quadlet_dir }}/{{ rc_name }}.container"
+        - "{{ rc_quadlet_dir }}/{{ rc_name }}.env"
+      notify: Reload user systemd
+
+    - name: Remove the container itself
+      containers.podman.podman_container:
+        name: "{{ rc_name }}"
+        state: absent
+
+    - name: Remove templated config files
+      ansible.builtin.file:
+        path: "{{ item.dest }}"
+        state: absent
+      loop: "{{ rc_config_files + rc_secret_config_files }}"
+      loop_control:
+        label: "{{ item.dest }}"
+
+    - name: Remove the role-created network
+      containers.podman.podman_network:
+        name: "{{ rc_name }}"
+        state: absent
+      when: rc_create_network
+
+# --- Creation --------------------------------------------------------------
+
+- name: Ensure the rootless Quadlet directory exists
+  ansible.builtin.file:
+    path: "{{ rc_quadlet_dir }}"
+    state: directory
+    mode: "0755"
+  when: rc_state != 'absent'
+
+- name: Ensure the role-created network exists
+  containers.podman.podman_network:
+    name: "{{ rc_name }}"
+  when:
+    - rc_state != 'absent'
+    - rc_create_network
+
+- name: Ensure the managed config directory exists
+  ansible.builtin.file:
+    path: "{{ rc_config_dir }}"
+    state: directory
+    mode: "0755"
+  when:
+    - rc_state != 'absent'
+    - (rc_config_files + rc_secret_config_files) | length > 0
+
+# Deployment-specific config bind-mounted over whatever the image ships, so the
+# source repository never has to be modified to suit this deployment.
+- name: Template deployment-specific config files
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0644"
+  loop: "{{ rc_config_files }}"
+  register: rc_config_written
+  when: rc_state != 'absent'
+
+# For apps that only read a secret from their own config file. Same handling
+# as the secret env file below: 0600, never logged, never diffed.
+- name: Template secret config files
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "0600"
+  loop: "{{ rc_secret_config_files }}"
+  diff: false
+  no_log: true
+  register: rc_secret_config_written
+  when: rc_state != 'absent'
+
+- name: Install the secret environment file
+  ansible.builtin.template:
+    src: secret.env.j2
+    dest: "{{ rc_quadlet_dir }}/{{ rc_name }}.env"
+    mode: "0600"
+  diff: false
+  no_log: true
+  register: rc_secret_file
+  when:
+    - rc_state != 'absent'
+    - rc_secret_environment | length > 0
+
+- name: Remove an unused secret environment file
+  ansible.builtin.file:
+    path: "{{ rc_quadlet_dir }}/{{ rc_name }}.env"
+    state: absent
+  register: rc_secret_file_removed
+  when:
+    - rc_state != 'absent'
+    - rc_secret_environment | length == 0
+
+- name: Install the Quadlet unit
+  ansible.builtin.template:
+    src: container.j2
+    dest: "{{ rc_quadlet_dir }}/{{ rc_name }}.container"
+    mode: "0644"
+  register: rc_quadlet_file
+  when: rc_state != 'absent'
+
+# Quadlet units are generated at daemon-reload, so the reload must happen
+# before we can start them -- a notified handler would run too late.
+- name: Reload the user systemd manager
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+    scope: user
+  when:
+    - rc_state != 'absent'
+    - rc_quadlet_file.changed or rc_secret_file.changed | default(false)
+      or rc_secret_file_removed.changed | default(false)
+      or rc_config_written.changed | default(false)
+      or rc_secret_config_written.changed | default(false)
+
+# On a first converge the generated unit does not exist yet -- and in check
+# mode it never will, because the Quadlet file was not actually written. Both
+# are tolerated rather than treated as failures, so --check stays usable.
+- name: Ensure the container is running
+  ansible.builtin.systemd_service:
+    unit: "{{ rc_name }}.service"
+    state: started
+    scope: user
+  when: rc_state == 'running'
+  register: rc_svc
+  ignore_errors: true
+  failed_when: not ansible_check_mode and rc_svc.failed
+  changed_when: rc_svc.changed or (ansible_check_mode and rc_svc.failed)
+
+- name: Restart the container when its configuration changed
+  ansible.builtin.systemd_service:
+    unit: "{{ rc_name }}.service"
+    state: restarted
+    scope: user
+  when:
+    - rc_state == 'running'
+    - rc_quadlet_file.changed or rc_secret_file.changed | default(false)
+      or rc_secret_file_removed.changed | default(false)
+      or rc_config_written.changed | default(false)
+      or rc_secret_config_written.changed | default(false)
+  register: rc_svc
+  ignore_errors: true
+  failed_when: not ansible_check_mode and rc_svc.failed
+  changed_when: rc_svc.changed or (ansible_check_mode and rc_svc.failed)
+
+- name: Ensure the container is stopped
+  ansible.builtin.systemd_service:
+    unit: "{{ rc_name }}.service"
+    state: stopped
+    scope: user
+  when: rc_state == 'stopped'
+  register: rc_svc
+  failed_when: not ansible_check_mode and rc_svc.failed

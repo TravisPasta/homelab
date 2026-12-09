@@ -1,0 +1,101 @@
+#!/bin/bash
+# Hourly watchdog. Managed by Ansible (role update_run).
+#
+# The backstop behind the monitoring stack. While Alertmanager shows
+# Prometheus's always-firing Watchdog heartbeat, alerting works and this
+# stays silent. When it does not, it reports that monitoring is down and
+# checks the basics itself: the last backup failed or is too old, a drive is
+# missing or nearly full, or a systemd unit has failed. Without monitoring
+# (ALERTMANAGER_URL empty) it always does the latter.
+#
+# Alerts on Telegram, with sound. It speaks only when the set of problems
+# changes (and says so when they are gone), with a quiet reminder every
+# three days while they last.
+#
+# Usage: tserver-watchdog [--no-notify] [--test]
+#   --test  send a test message and exit
+set -uo pipefail
+# shellcheck source=/dev/null
+source "$HOME/.local/lib/tserver-update/common.sh"
+
+# shellcheck disable=SC2034 # NO_NOTIFY is read by notify() in common.sh
+case ${1:-} in
+--no-notify) NO_NOTIFY=1 ;;
+--test)
+	notify quiet "🔧 <b>$HOST_LABEL</b>: watchdog test message. Nothing to do."
+	exit 0
+	;;
+"") ;;
+*) sed -n '15,16s/^# \{0,1\}//p' "$0"; exit 2 ;;
+esac
+
+problems=()
+
+# Prometheus re-sends the heartbeat every minute with a few minutes'
+# validity, so it vanishes from Alertmanager soon after either one stops.
+heartbeat() {
+	curl -sf -m 10 "$ALERTMANAGER_URL/api/v2/alerts?active=true&filter=alertname%3D%22Watchdog%22" |
+		jq -e 'length > 0' >/dev/null 2>&1
+}
+
+if [ -n "${ALERTMANAGER_URL:-}" ]; then
+	if heartbeat; then
+		log "monitoring heartbeat present; Alertmanager covers the checks"
+		COVERED=1
+	else
+		problems+=("Monitoring is down: Alertmanager shows no Watchdog heartbeat, so no alerts are being sent. Checking the basics here instead")
+	fi
+fi
+
+basic_checks() {
+	read_backup_status
+	case $BACKUP_RESULT in
+	ok) ;;
+	missing) problems+=("No backup has been recorded yet") ;;
+	*) problems+=("The last backup ended '$BACKUP_RESULT': $(cut -c1-150 <<<"$BACKUP_DETAIL")") ;;
+	esac
+	[ "$BACKUP_AGE_H" -gt "$BACKUP_MAX_AGE_H" ] &&
+		problems+=("The last backup finished $BACKUP_AGE_H h ago (expected every 48 h)")
+
+	while read -r d p; do
+		if [ "$p" = unmounted ]; then
+			problems+=("$d is not mounted")
+		elif [ "$p" -ge "$DISK_WARN" ]; then
+			problems+=("$d is $p% full")
+		fi
+	done < <(disk_usage)
+
+	while read -r u; do
+		[ -n "$u" ] && problems+=("Failed unit: $u")
+	done < <(failed_units)
+}
+[ "${COVERED:-0}" = 1 ] || basic_checks
+
+state=$STATE_DIR/watchdog.last
+now=$(date +%s)
+cur=$(printf '%s\n' "${problems[@]}" | sed '/^$/d' | sort)
+last_t=$(head -n1 "$state" 2>/dev/null || echo 0)
+prev=$(tail -n +2 "$state" 2>/dev/null)
+
+list() {
+	sed 's/^/• /' | esc
+}
+
+if [ "$cur" != "$prev" ]; then
+	if [ -n "$cur" ]; then
+		new=$(comm -23 <(echo "$cur") <(echo "$prev"))
+		msg="🔴 <b>$HOST_LABEL needs attention</b>"$'\n'"$(list <<<"$cur")"
+		[ -n "$prev" ] && [ -n "$new" ] && [ "$new" != "$cur" ] && msg+=$'\n'"<i>New since the last message:</i>"$'\n'"$(list <<<"$new")"
+		if [ -n "$new" ]; then notify loud "$msg"; else notify quiet "${msg/🔴/🟡}"$'\n'"<i>(some problems cleared)</i>"; fi
+	else
+		notify quiet "✅ <b>$HOST_LABEL</b>: the earlier problems are gone."
+	fi
+	printf '%s\n%s\n' "$now" "$cur" >"$state"
+elif [ -n "$cur" ] && [ $((now - last_t)) -ge $((72 * 3600)) ]; then
+	notify quiet "🟡 <b>$HOST_LABEL reminder</b>, still open:"$'\n'"$(list <<<"$cur")"
+	printf '%s\n%s\n' "$now" "$cur" >"$state"
+else
+	log "no change (${#problems[@]} problem(s))"
+fi
+find "$STATE_DIR/logs" -name 'tserver-watchdog-*.log' -mtime +56 -delete
+exit 0

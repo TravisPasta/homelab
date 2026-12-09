@@ -1,0 +1,124 @@
+---
+- name: Ensure the SSH directory exists
+  ansible.builtin.file:
+    path: "{{ ansible_facts.env.HOME }}/.ssh"
+    state: directory
+    mode: "0700"
+
+- name: Install the read-only deploy key
+  ansible.builtin.copy:
+    content: "{{ ib_deploy_key }}"
+    dest: "{{ ib_key_path }}"
+    mode: "0600"
+  no_log: true
+  diff: false
+  register: ib_key_install
+
+- name: Check out the repository at the pinned ref
+  ansible.builtin.git:
+    repo: "{{ ib_repo }}"
+    dest: "{{ ib_dest }}"
+    version: "{{ ib_version }}"
+    key_file: "{{ ib_key_path }}"
+    accept_newhostkey: true
+    force: true
+  register: ib_checkout
+  # In check mode the key above is only reported, never written, so on the
+  # FIRST deploy of a repo git has no key to authenticate with and fails with
+  # "Identity file ... not accessible". Tolerate exactly that case, so --check
+  # works for new services too. A real run installs the key first, so any
+  # failure there is genuine and still fails loudly.
+  failed_when:
+    - ib_checkout is failed
+    - not (ansible_check_mode and ib_key_install is changed)
+
+# Set after the checkout so the tag can name the commit. With a branch as
+# ib_version, a plain tag would be identical for every commit: the image would
+# be rebuilt but the Quadlet unit would not change, so the container would
+# keep running the old code. The commit suffix makes each commit its own tag.
+- name: Set the fully qualified image tag
+  ansible.builtin.set_fact:
+    ib_image: >-
+      localhost/{{ ib_name }}:{{ ib_version }}{{
+      ('-' ~ (ib_checkout.after | default('unknown', true))[:7]) if ib_tag_with_commit else '' }}
+
+- name: Apply deployment-specific overrides into the checkout
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ ib_dest }}/{{ item.dest }}"
+    mode: "0644"
+  loop: "{{ ib_overrides }}"
+  register: ib_override_files
+
+- name: Check whether the image tag already exists
+  ansible.builtin.command:
+    cmd: "podman image exists {{ ib_image }}"
+  register: ib_image_present
+  changed_when: false
+  failed_when: false
+
+# A fact rather than an inline `when`, so the report below can tell "would be
+# built" from "already present" in check mode, where the build is skipped.
+- name: Decide whether the image needs building
+  ansible.builtin.set_fact:
+    ib_needs_build: >-
+      {{ ib_image_present.rc != 0
+         or ib_force_rebuild
+         or ib_checkout.changed
+         or ib_override_files.changed }}
+
+- name: Build the image
+  ansible.builtin.command:
+    cmd: >-
+      podman build
+      --tag {{ ib_image }}
+      --file {{ ib_dockerfile }}
+      {{ ib_context }}
+    chdir: "{{ ib_dest }}"
+  register: ib_build
+  changed_when: true
+  when: ib_needs_build | bool
+
+- name: Report the built image
+  ansible.builtin.debug:
+    msg: >-
+      {{ ib_image }} — {{
+      'freshly built' if ib_build.changed | default(false)
+      else 'would be built (skipped in check mode)' if ib_needs_build | bool
+      else 'already present, build skipped' }}
+      (source ref {{ ib_version }} at {{ ib_checkout.after | default('unknown') }})
+
+# A branch-tracking service builds a new image on every commit; without this
+# they pile up forever. The image just built (or pinned) is never removed, and
+# an image a container still uses is skipped rather than forced away -- with
+# ib_keep_images >= 2 that is the previous build, running until the restart.
+- name: List earlier builds of this image
+  ansible.builtin.command:
+    cmd: "podman images --format json --filter reference=localhost/{{ ib_name }}"
+  register: ib_existing_images
+  changed_when: false
+  check_mode: false
+  when: ib_keep_images | int > 0
+
+- name: Remove builds beyond the newest {{ ib_keep_images }}
+  ansible.builtin.command:
+    cmd: "podman rmi {{ item.Id }}"
+  # The current image is taken out of the list first and counts as one of the
+  # kept builds, so the newest (ib_keep_images - 1) others survive.
+  loop: >-
+    {{ (ib_existing_images.stdout | default('[]', true) | from_json
+        | selectattr('Names', 'defined')
+        | rejectattr('Names', 'contains', ib_image)
+        | sort(attribute='Created', reverse=true)
+        | list)[(ib_keep_images | int) - 1:] }}
+  loop_control:
+    label: "{{ item.Names | default([item.Id[:12]]) | join(', ') }}"
+  register: ib_removed
+  changed_when: ib_removed.rc == 0
+  failed_when: ib_removed.rc != 0 and 'in use' not in ib_removed.stderr
+  # Only prune once the current image demonstrably exists; otherwise the
+  # "keep" count would be spent on older builds alone.
+  when:
+    - ib_keep_images | int > 0
+    - ib_image in (ib_existing_images.stdout | default('[]', true) | from_json
+                   | map(attribute='Names') | select('defined') | flatten)

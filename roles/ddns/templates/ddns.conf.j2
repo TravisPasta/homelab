@@ -1,0 +1,15 @@
+# Managed by Ansible (role ddns). Read by tserver-ddns.
+FRITZBOX={{ ddns_fritzbox | quote }}
+INTERFACE={{ ddns_interface | quote }}
+PORKBUN={{ ddns_porkbun_bin | quote }}
+CONFIG_DIR={{ ddns_config_dir | quote }}
+TEXTFILE_DIR={{ ddns_textfile_dir | quote }}
+RESYNC_SECONDS={{ (ddns_resync_hours | int) * 3600 }}
+# domain|config file|subdomain (empty: the domain itself)
+NAMES=(
+{% for d in ddns_domains %}
+{% for s in d.subdomains %}
+	{{ (d.domain ~ '|' ~ d.config ~ '|' ~ s) | quote }}
+{% endfor %}
+{% endfor %}
+)

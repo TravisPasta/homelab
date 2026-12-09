@@ -1,0 +1,133 @@
+---
+# The server: a small-form-factor office PC, Ubuntu 24.04, Podman 4.9.
+# LAN 192.168.1.10/24 (eno1), WireGuard hub 10.8.0.1/24.
+# Every value here is an example; replace the domains, paths and addresses.
+
+# --- Storage profile --------------------------------------------------------
+# Every data path is a variable, so another machine can relocate all of them.
+has_external_drives: true
+
+data_root: "/home/homelab"                       # per-service bind mounts
+media_root: "/mnt/media"                        # external drive: photos, media
+media_root_secondary: "/mnt/backup"             # external drive: the restic repository
+
+immich_library: "{{ media_root }}/immich/library"
+immich_db_data: "{{ data_root }}/immich/postgres"    # internal disk, not NTFS
+jellyfin_media: "{{ media_root }}/media"
+
+# --- Networking -------------------------------------------------------------
+primary_interface: eno1
+lan_cidr: "192.168.1.0/24"
+wg_interface: wg0
+wg_address: "10.8.0.1/24"
+wg_listen_port: 51820
+wg_public_key: "<server public key>"
+wg_peers:
+  - name: "desktop"
+    public_key: "<desktop public key>"
+    allowed_ips: "10.8.0.2/32"
+  - name: "phone"
+    public_key: "<phone public key>"
+    allowed_ips: "10.8.0.3/32"
+
+ssh_port: 22
+
+# --- Domains ----------------------------------------------------------------
+primary_domain: "example.com"
+# Kept current every minute by role ddns (tserver-ddns.timer); subdomain ""
+# is the domain itself. The other public names are CNAMEs to these.
+ddns_domains:
+  - domain: "example.com"
+    config: "config-example.json"
+    subdomains: [""]
+
+# --- My website -------------------------------------------------------------
+# Host port kept identical to the container it replaces, so the existing
+# Caddy vhost (example.com -> 0.0.0.0:10010) needs no change at all.
+self_website_port: 10010
+
+# --- Jellyfin ---------------------------------------------------------------
+# Caddy (jelly.example.com) proxies to it.
+jellyfin_port: "8096"
+# Jellyfin's named volumes were created under keep-id with uid 1000; changing
+# either breaks its access to its own library database.
+jellyfin_user: "1000:1000"
+jellyfin_userns: "keep-id"
+
+# --- copyparty --------------------------------------------------------------
+# Deliberately NOT public: no Caddy vhost, no DNS record. Reached directly at
+# http://10.8.0.1:3923 (WireGuard) or http://192.168.1.10:3923 (LAN).
+# Three layers keep the internet out: the router forwards no such port, ufw
+# denies it from anywhere but the LAN and WireGuard, and copyparty itself
+# refuses any client outside these CIDRs (ipa).
+copyparty_port: "3923"
+copyparty_allowed_cidrs:
+  - "{{ lan_cidr }}"
+  - "10.8.0.0/24"
+copyparty_user: "homelab"
+
+# --- Renovate ---------------------------------------------------------------
+# Daily, 04:00 UTC (05:00 / 06:00 in Berlin): a quiet time, and on Mondays
+# before the weekly update run that applies what Renovate merged. Daily so
+# that what it merges, and the PRs it opens, never wait a week for the next
+# run; deploying stays weekly.
+renovate_schedule: "*-*-* 04:00:00"
+
+# --- Weekly update run --------------------------------------------------------
+# After Renovate (04:00).
+update_run_schedule: "Mon *-*-* 05:15:00"
+
+# --- Vaultwarden --------------------------------------------------------------
+# Localhost only: Caddy (bitwarden.example.com -> :8080) is its one client, and
+# the web vault refuses to work over plain http from the LAN anyway.
+vaultwarden_port: "127.0.0.1:8080"
+vaultwarden_data: "{{ data_root }}/vaultwarden-data"
+
+# --- HedgeDoc -----------------------------------------------------------------
+# Localhost only: Caddy (docs.example.com -> 127.0.0.1:13000) is its one client.
+hedgedoc_port: "127.0.0.1:13000"
+hedgedoc_domain: "docs.example.com"
+hedgedoc_root: "{{ data_root }}/hedgedoc"
+
+# --- CouchDB (Obsidian sync) --------------------------------------------------
+# Localhost only: Caddy (notes.example.com -> 127.0.0.1:5984) is its one client.
+couchdb_port: "127.0.0.1:5984"
+# The server admin (Ansible and the update run's health check only) and the
+# database the Obsidian apps sync with.
+couchdb_admin_user: "admin"
+couchdb_database: "notes"
+
+# --- Immich -------------------------------------------------------------------
+# 2283 on all interfaces, as under compose: the phone app may use the LAN
+# address. Caddy (photos.example.com) proxies to 127.0.0.1:2283.
+immich_port: "2283"
+immich_root: "{{ media_root }}/immich"
+immich_tz: "Europe/Berlin"
+
+# --- Monitoring ---------------------------------------------------------------
+# Settings in group_vars/all/monitoring.yml. The vhosts in the Caddyfile that
+# serve something real. The probes leave through the router and come back in
+# (hairpin NAT), so they prove Caddy, the backend and the certificate, not
+# reachability from outside.
+monitoring_probe_urls:
+  - https://example.com/
+  - https://www.example.com/
+  - https://photos.example.com/
+  - https://docs.example.com/
+  - https://notes.example.com/
+  - https://bitwarden.example.com/
+  - https://jelly.example.com/
+  - https://home.example.com/
+
+# --- Home Assistant -------------------------------------------------------------
+# Rootless since 2026-11-01 (was root podman, --privileged). Host networking,
+# as before: WiZ and HA's own discovery, Wake-on-LAN broadcasts and the phone
+# apps on the LAN need it. Caddy (home.example.com) proxies to 127.0.0.1:8123;
+# the trusted-proxy settings live in HA's own storage since 2026.8.
+# Container root is homelab (no userns flags), who owns the whole config dir.
+# The Zigbee stick is owned by homelab through a udev rule
+# (files/homeassistant/70-zigbee-stick.rules, installed by hand).
+homeassistant_config: "{{ data_root }}/homeAssistant/config"
+homeassistant_port: "8123"
+homeassistant_tz: "Europe/Berlin"
+homeassistant_zigbee_device: "/dev/serial/by-id/usb-ITead_Sonoff_Zigbee_3.0_USB_Dongle_Plus_<serial>-if00-port0"

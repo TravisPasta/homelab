@@ -1,0 +1,99 @@
+---
+# The login and the database the Obsidian apps sync through. Idempotent: a
+# second run changes nothing, a password changed in the vault is applied.
+#
+# The obsidian user is admin of the notes database only (plain members could
+# not write design documents) and has no rights anywhere else. The server
+# admin stays with Ansible.
+#
+# Skipped in --check: every step is an HTTP call that would act for real.
+#
+# On the server's own update runs the obsidian password is the placeholder
+# (it is kept off the server on purpose), so the user steps are skipped
+# there; the user already exists from the desktop's deploys.
+
+# Without this, a run with the placeholder as the admin password would use
+# it -- and rootless_container refuses that anyway, before CouchDB starts.
+- name: Refuse to set up CouchDB without its admin password
+  ansible.builtin.assert:
+    that:
+      - couchdb_livesync_admin_password != couchdb_livesync_placeholder
+    fail_msg: >-
+      vault_couchdb_admin_password is the update run's placeholder: add it to
+      update_run_ansible_secrets and deploy --tags update-run.
+    quiet: true
+
+- name: Set up the Obsidian sync login and database
+  when: not ansible_check_mode
+  module_defaults:
+    ansible.builtin.uri:
+      url_username: "{{ couchdb_livesync_admin_user }}"
+      url_password: "{{ couchdb_livesync_admin_password }}"
+      force_basic_auth: true
+  vars:
+    couchdb_livesync_security:
+      admins: { names: ["{{ couchdb_livesync_user }}"], roles: [] }
+      members: { names: ["{{ couchdb_livesync_user }}"], roles: [] }
+  block:
+    # Right after a (re)start CouchDB needs a few seconds.
+    - name: Wait for CouchDB to answer
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/_up"
+      register: couchdb_up
+      until: couchdb_up.status == 200
+      retries: 30
+      delay: 2
+
+    - name: Create the notes database
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/{{ couchdb_livesync_database }}"
+        method: PUT
+        status_code: [201, 202, 412]
+      register: couchdb_db
+      changed_when: couchdb_db.status in [201, 202]
+
+    # Logging in as the app tells whether the user exists with the current
+    # password; only then is there nothing to do.
+    - name: Check the Obsidian login
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/_session"
+        url_username: "{{ couchdb_livesync_user }}"
+        url_password: "{{ couchdb_livesync_password }}"
+        status_code: [200, 401]
+      register: couchdb_login
+      when: couchdb_livesync_password != couchdb_livesync_placeholder
+
+    - name: Look up the Obsidian user
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/_users/org.couchdb.user:{{ couchdb_livesync_user }}"
+        status_code: [200, 404]
+      register: couchdb_user
+      when: couchdb_login.status | default(200) != 200
+
+    - name: Create the Obsidian user, or set its password
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/_users/org.couchdb.user:{{ couchdb_livesync_user }}"
+        method: PUT
+        body_format: json
+        body: >-
+          {{ {'name': couchdb_livesync_user, 'password': couchdb_livesync_password,
+              'roles': [], 'type': 'user'}
+             | combine({'_rev': couchdb_user.json._rev} if couchdb_user.status == 200 else {}) }}
+        status_code: [201, 202]
+      changed_when: true
+      no_log: true
+      when: couchdb_login.status | default(200) != 200
+
+    - name: Read the notes database's permissions
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/{{ couchdb_livesync_database }}/_security"
+      register: couchdb_security
+
+    - name: Make the Obsidian user the only one allowed in the notes database
+      ansible.builtin.uri:
+        url: "{{ couchdb_livesync_url }}/{{ couchdb_livesync_database }}/_security"
+        method: PUT
+        body_format: json
+        body: "{{ couchdb_livesync_security }}"
+      changed_when: true
+      when: couchdb_security.json != couchdb_livesync_security

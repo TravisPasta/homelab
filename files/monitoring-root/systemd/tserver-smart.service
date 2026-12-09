@@ -1,0 +1,9 @@
+# Installed by files/monitoring-root/install.sh (homelab).
+[Unit]
+Description=SMART readings for node_exporter (does not wake sleeping drives)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tserver-smart
+Nice=10
+TimeoutStartSec=5min

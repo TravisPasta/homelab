@@ -1,0 +1,231 @@
+#!/bin/bash
+# Backup of tserver (every second night) into the restic repository on /mnt/backup.
+# Run by tserver-backup.service as root; takes no arguments. What is saved and
+# how many versions are kept is in /etc/tserver-backup/backup.conf.
+#
+#   1. Refuse to run if a drive is missing or the target is nearly full.
+#   2. Consistent copies of every live database into /var/backups/tserver:
+#      SQLite through its online backup (run as the file's owner, so no
+#      root-owned -wal/-shm files are left behind for the app to trip on),
+#      Postgres through pg_dump inside its container.
+#   3. restic backup of everything in SOURCES (deduplicated, so unchanged data
+#      costs nothing), plus Immich's motion-photo originals.
+#   4. Keep KEEP_DAILY daily and KEEP_WEEKLY weekly snapshots, prune the
+#      rest, check the repo.
+#
+# A failed database copy does not stop the file backup, but makes the run
+# exit non-zero so it shows up as failed. Status: tserver-backup-status.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+source /etc/tserver-backup/backup.conf
+export RESTIC_REPOSITORY=$REPO RESTIC_PASSWORD_FILE=$PASSWORD_FILE RESTIC_CACHE_DIR=$CACHE_DIR
+
+LOG=/var/log/tserver-backup.log
+STATUS=/var/lib/tserver-backup/last-run
+SERVICE_USER=homelab
+ERRORS=0
+
+log() {
+	local m
+	m="[$(date -u +%FT%TZ)] $*"
+	echo "$m"
+	{ echo "$m" >>"$LOG"; } 2>/dev/null || true
+}
+
+fail() {
+	log "ERROR: $*"
+	ERRORS=$((ERRORS + 1))
+}
+
+die() {
+	log "ERROR: $*"
+	write_status failed "$*"
+	exit 1
+}
+
+write_status() {
+	mkdir -p "$(dirname "$STATUS")"
+	printf 'time=%s\nresult=%s\ndetail=%s\n' "$(date -u +%FT%TZ)" "$1" "$2" >"$STATUS"
+}
+
+# Run a command as the homelab user, with its rootless podman environment. A
+# clean environment matters: with root's HOME, podman would look for homelab's
+# containers under /root.
+as_service_user() {
+	(cd / && runuser -u "$SERVICE_USER" -- env -i \
+		HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)" \
+		XDG_RUNTIME_DIR="/run/user/$(id -u "$SERVICE_USER")" \
+		PATH="$PATH" LC_ALL=C "$@")
+}
+
+if [ $# -ne 0 ]; then
+	echo "usage: tserver-backup (no arguments)"
+	exit 2
+fi
+[ "$(id -u)" -eq 0 ] || {
+	echo "must run as root"
+	exit 1
+}
+exec 9>/run/lock/tserver-backup.lock
+flock -n 9 || {
+	echo "another backup is running"
+	exit 1
+}
+
+# --- 1. Preconditions --------------------------------------------------------
+for m in "${REQUIRED_MOUNTS[@]}"; do
+	mountpoint -q "$m" || die "$m is not mounted; not backing up"
+done
+free_gb=$(($(df -B1 --output=avail "$(dirname "$REPO")" | tail -n1) / 1024 / 1024 / 1024))
+[ "$free_gb" -ge "$MIN_FREE_GB" ] || die "only ${free_gb} GB free on the backup drive (minimum $MIN_FREE_GB)"
+log "starting backup (${free_gb} GB free on the backup drive)"
+
+# --- 2. Consistent database copies ---------------------------------------------
+mkdir -p "$DUMP_DIR"
+chmod 0700 "$DUMP_DIR"
+workdir=$(mktemp -d "$DUMP_DIR/.run.XXXXXX")
+trap 'rm -rf "$workdir"' EXIT
+# The copies are written by each database's owner, so give them a way in.
+chmod 0711 "$DUMP_DIR"
+chmod 0777 "$workdir"
+
+# Every file this run is meant to produce, and the ones it actually produced
+# intact. Only the latter replace last run's copies; anything in DUMP_DIR that
+# is no longer expected at all (e.g. a database removed from the config) goes.
+expected=("crontab-$SERVICE_USER.txt" immich-motion-originals.list)
+good=()
+
+for db in "${SQLITE_DBS[@]}"; do
+	# No leading dot (".local/..."): a hidden copy would be skipped by globs.
+	name=$(echo "${db#/home/homelab/}" | tr '/ ' '__' | sed 's/^\.*//')
+	expected+=("$name")
+	if [ ! -f "$db" ]; then
+		fail "SQLite database missing: $db"
+		continue
+	fi
+	case "$db" in
+	/home/homelab/.local/share/containers/storage/volumes/*)
+		# Volume roots belong to the container's root (e.g. uid 100000), so
+		# only homelab's user namespace can reach the file; anything sqlite
+		# creates there is then owned by the user the container runs as.
+		copy=(as_service_user podman unshare sqlite3)
+		;;
+	*)
+		# As the file's owner, plus homelab's group: a database that belongs
+		# to a subuid (e.g. 100999) could not otherwise enter /home/homelab (750).
+		copy=(setpriv --reuid="$(stat -c %u "$db")" --regid="$(stat -c %g "$db")"
+			--groups="$(id -g "$SERVICE_USER")" sqlite3)
+		;;
+	esac
+	# The copy inherits WAL mode; switch it to a single self-contained file
+	# before checking it, so no -wal/-shm companions are left next to it.
+	if "${copy[@]}" "$db" ".timeout 30000" ".backup '$workdir/$name'" &&
+		sqlite3 "$workdir/$name" 'PRAGMA journal_mode=DELETE;' >/dev/null &&
+		[ "$(sqlite3 "$workdir/$name" 'PRAGMA quick_check;')" = ok ]; then
+		good+=("$name")
+		log "sqlite: $name ($(du -h "$workdir/$name" | cut -f1))"
+	else
+		fail "sqlite copy failed or failed its check: $db"
+	fi
+done
+
+for spec in "${POSTGRES_DUMPS[@]}"; do
+	IFS='|' read -r name container cmd <<<"$spec"
+	expected+=("postgres-$name.sql.gz")
+	# pipefail makes a failing pg_dump fail the whole pipeline.
+	if as_service_user podman exec "$container" sh -c "$cmd" | gzip -6 >"$workdir/postgres-$name.sql.gz" &&
+		gzip -t "$workdir/postgres-$name.sql.gz"; then
+		good+=("postgres-$name.sql.gz")
+		log "postgres: $name ($(du -h "$workdir/postgres-$name.sql.gz" | cut -f1))"
+	else
+		fail "postgres dump failed: $name ($container)"
+	fi
+done
+
+if crontab -l -u "$SERVICE_USER" >"$workdir/crontab-$SERVICE_USER.txt" 2>/dev/null; then
+	good+=("crontab-$SERVICE_USER.txt")
+fi
+
+# Immich motion-photo originals under encoded-video/, as host paths.
+if as_service_user podman exec immich_postgres sh -c \
+	'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "select \"originalPath\" from asset where \"originalPath\" like '"'"'/data/encoded-video/%'"'"'"' |
+	sed "s#^/data/#$IMMICH_LIBRARY_HOST/#" >"$workdir/immich-motion-originals.list"; then
+	good+=(immich-motion-originals.list)
+	log "immich: $(wc -l <"$workdir/immich-motion-originals.list") motion-photo originals listed"
+else
+	fail "could not list Immich motion-photo originals"
+fi
+
+chmod 0700 "$DUMP_DIR" "$workdir"
+chown -R root:root "$workdir"
+chmod -R go-rwx "$workdir"
+# Only intact copies replace the previous ones: a database whose copy failed
+# tonight keeps its last good copy in the backup. Failed attempts and their
+# companions are thrown away with the work dir.
+for f in "${good[@]}"; do
+	mv -f "$workdir/$f" "$DUMP_DIR/$f"
+done
+# dotglob: also catch hidden leftovers (e.g. an earlier ".local_..." copy).
+# Only files: this run's own work dir (.run.*) lives here too.
+shopt -s dotglob
+for f in "$DUMP_DIR"/*; do
+	[ -f "$f" ] || continue
+	keep=0
+	for e in "${expected[@]}"; do
+		[ "$(basename "$f")" = "$e" ] && keep=1 && break
+	done
+	if [ "$keep" = 0 ]; then
+		rm -f "$f"
+		log "removed stale copy: $(basename "$f")"
+	fi
+done
+shopt -u dotglob
+motion_list=$DUMP_DIR/immich-motion-originals.list
+[ -f "$motion_list" ] || : >"$motion_list"
+
+# --- 3. Back up ----------------------------------------------------------------
+log "restic backup of ${#SOURCES[@]} sources"
+if nice -n 19 ionice -c 3 restic backup --quiet --tag scheduled \
+	--exclude-file /etc/tserver-backup/excludes.txt --exclude-caches \
+	--files-from "$motion_list" "${SOURCES[@]}"; then
+	log "restic backup finished"
+else
+	rc=$?
+	# 3 = some files could not be read (e.g. vanished mid-run): snapshot exists.
+	if [ "$rc" -eq 3 ]; then
+		fail "restic backup finished, but some files could not be read"
+	else
+		die "restic backup failed (exit $rc)"
+	fi
+fi
+
+# --- 4. Retention and checks ---------------------------------------------------
+log "keeping $KEEP_DAILY daily and $KEEP_WEEKLY weekly snapshots, pruning the rest"
+restic forget --quiet --tag scheduled --keep-daily "$KEEP_DAILY" --keep-weekly "$KEEP_WEEKLY" --prune ||
+	fail "restic forget/prune failed"
+
+# The timer fires every second day, so a fixed weekday would be missed half
+# the time; re-read data whenever the last re-read is old enough instead.
+deep_stamp=/var/lib/tserver-backup/last-read-data-check
+if [ ! -f "$deep_stamp" ] || [ $(($(date +%s) - $(stat -c %Y "$deep_stamp"))) -ge $((CHECK_READ_DATA_EVERY_DAYS * 86400 - 43200)) ]; then
+	log "check, re-reading $CHECK_READ_DATA_SUBSET of the stored data"
+	if restic check --read-data-subset="$CHECK_READ_DATA_SUBSET"; then
+		touch "$deep_stamp"
+	else
+		fail "restic check found problems"
+	fi
+else
+	restic check || fail "restic check found problems"
+fi
+
+latest=$(restic snapshots --json --latest 1 --tag scheduled | jq -r '.[-1].short_id // "none"')
+if [ "$ERRORS" -eq 0 ]; then
+	write_status ok "snapshot $latest"
+	log "done: snapshot $latest"
+else
+	write_status degraded "snapshot $latest with $ERRORS problem(s), see $LOG"
+	log "done with $ERRORS problem(s): snapshot $latest"
+	exit 1
+fi

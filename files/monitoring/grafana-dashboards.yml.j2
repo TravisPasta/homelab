@@ -1,0 +1,15 @@
+# Managed by Ansible (files/monitoring/grafana-dashboards.yml.j2).
+# Dashboards come from the repo (roles/monitoring/files/dashboards) and are
+# re-read every 30 s; changes made in the UI cannot be saved over them --
+# use "Save as" for a scratch copy, or change the JSON in the repo.
+apiVersion: 1
+
+providers:
+  - name: tserver
+    folder: tserver
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards

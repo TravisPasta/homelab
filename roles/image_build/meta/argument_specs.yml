@@ -1,0 +1,75 @@
+---
+argument_specs:
+  main:
+    short_description: Build a container image from a private Git repository at a pinned ref
+    description:
+      - Clones or updates a repository at an exact git ref, then builds a local image
+        tagged with that ref, so the tag records exactly which source produced it.
+      - The ref is the release variable. Changing it produces a new image tag, which
+        changes the Quadlet unit, which recreates the container. Previous tags stay on
+        disk, so rolling back is just setting the variable back.
+      - Authenticates with a read-only deploy key held in the vault, so a from-zero
+        rebuild needs no interactive GitHub step.
+    options:
+      ib_name:
+        type: str
+        required: true
+        description: Short image name. The built tag is localhost/<ib_name>:<ib_version>.
+      ib_repo:
+        type: str
+        required: true
+        description: SSH clone URL, e.g. git@github.com:owner/repo.git
+      ib_version:
+        type: str
+        required: true
+        description: Git ref to build -- a release tag, branch or commit SHA.
+      ib_dest:
+        type: str
+        required: true
+        description: Checkout directory on the target host.
+      ib_deploy_key:
+        type: str
+        required: true
+        description: Private half of the repository's read-only deploy key.
+      ib_dockerfile:
+        type: str
+        required: false
+        default: Dockerfile
+      ib_context:
+        type: str
+        required: false
+        default: "."
+        description: Build context, relative to ib_dest.
+      ib_force_rebuild:
+        type: bool
+        required: false
+        default: false
+        description: Rebuild even when the tag already exists locally.
+      ib_tag_with_commit:
+        type: bool
+        required: false
+        default: false
+        description: >-
+          Append the short commit SHA to the tag (localhost/<ib_name>:<ib_version>-<sha7>)
+          and expose it as the ib_image fact. Needed when ib_version is a branch:
+          every new commit then yields a new tag, which changes the Quadlet unit
+          and restarts the container.
+      ib_keep_images:
+        type: int
+        required: false
+        default: 0
+        description: >-
+          Keep only this many builds of localhost/<ib_name>, newest first; 0 keeps
+          everything. The current image always counts as one of them and is never
+          removed, and images still used by a container are skipped. Use 2 for a
+          branch-tracking service: the new build plus the previous one to roll
+          back to.
+      ib_overrides:
+        type: list
+        elements: dict
+        required: false
+        default: []
+        description: >-
+          Files to template into the checkout before building, as
+          {src, dest} pairs. Lets deployment-specific config be applied
+          without modifying the source repository.

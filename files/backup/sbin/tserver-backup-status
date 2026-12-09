@@ -1,0 +1,35 @@
+#!/bin/bash
+# Read-only overview of the backup: last run, versions kept, space.
+# Takes no arguments; changes nothing.
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+if [ $# -ne 0 ]; then
+	echo "usage: tserver-backup-status (no arguments)"
+	exit 2
+fi
+source /etc/tserver-backup/backup.conf
+export RESTIC_REPOSITORY=$REPO RESTIC_PASSWORD_FILE=$PASSWORD_FILE RESTIC_CACHE_DIR=$CACHE_DIR
+
+section() {
+	printf '\n== %s\n' "$1"
+}
+
+section "last run"
+cat /var/lib/tserver-backup/last-run 2>/dev/null || echo "(no run yet)"
+echo "service: $(systemctl is-active tserver-backup.service) | next run: $(systemctl show tserver-backup.timer -p NextElapseUSecRealtime --value)"
+
+section "versions kept ($KEEP_DAILY daily + $KEEP_WEEKLY weekly)"
+restic snapshots --no-lock --compact 2>&1 | tail -n +1
+
+section "space"
+echo "repository (stored, after dedup and compression): $(du -sh "$REPO" 2>/dev/null | cut -f1)"
+restic stats --no-lock --mode restore-size latest 2>/dev/null | grep -E 'Total Size' | sed 's/^ */newest version, as restored: /'
+df -h "$(dirname "$REPO")" | tail -n1 | awk '{print "backup drive: " $4 " free of " $2 " (" $5 " used)"}'
+
+section "database copies from the last run"
+ls -la --time-style=long-iso "$DUMP_DIR" 2>/dev/null | tail -n +4 | awk '{print $6, $7, $5, $8}'
+
+section "log (last 15 lines)"
+tail -n 15 /var/log/tserver-backup.log 2>/dev/null

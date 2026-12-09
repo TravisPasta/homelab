@@ -1,0 +1,9 @@
+# /etc/udev/rules.d/70-zigbee-stick.rules -- installed by hand (needs root):
+#   sudo install -m 0644 70-zigbee-stick.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload && sudo udevadm trigger --action=change /dev/ttyUSB0
+#
+# Home Assistant runs rootless as homelab (container root = homelab), so the
+# Zigbee coordinator must be homelab's: by default it is root:dialout 0660.
+# Only this one stick (Sonoff Zigbee 3.0 USB Dongle Plus, CP2102N), matched
+# by its serial number; every other serial device stays as it is.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="10c4", ATTRS{idProduct}=="ea60", ATTRS{serial}=="<your stick serial>", OWNER="homelab", GROUP="dialout", MODE="0660"

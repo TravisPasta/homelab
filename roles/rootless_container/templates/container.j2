@@ -1,0 +1,56 @@
+# Managed by Ansible (roles/rootless_container). Manual edits will be overwritten.
+[Unit]
+Description=Podman container {{ rc_name }} (rootless)
+StartLimitIntervalSec={{ rc_start_limit_interval_sec }}
+{% for arg in rc_unit_args %}
+{{ arg }}
+{% endfor %}
+
+[Container]
+ContainerName={{ rc_name }}
+Image={{ rc_image }}
+{% for port in rc_ports %}
+PublishPort={{ port }}
+{% endfor %}
+{% if rc_user | length > 0 %}
+User={{ rc_user }}
+{% endif %}
+{% if rc_userns | length > 0 %}
+UserNS={{ rc_userns }}
+{% endif %}
+{% if rc_create_network %}
+Network={{ rc_name }}
+{% endif %}
+{% for network in rc_networks %}
+Network={{ network }}
+{% endfor %}
+{% for volume in rc_volumes %}
+Volume={{ volume[0] }}:{{ volume[1] }}
+{% endfor %}
+{% for env_var in rc_environment | dict2items %}
+Environment={{ env_var.key }}="{{ env_var.value }}"
+{% endfor %}
+{% if rc_secret_environment | length > 0 %}
+EnvironmentFile={{ rc_quadlet_dir }}/{{ rc_name }}.env
+{% endif %}
+{% if rc_autoupdate %}
+AutoUpdate=registry
+{% endif %}
+{% for arg in rc_podman_args %}
+{{ arg }}
+{% endfor %}
+
+[Service]
+Restart={{ rc_restart_policy }}
+RestartSec={{ rc_restart_sec }}
+RestartSteps={{ rc_restart_steps }}
+RestartMaxDelaySec={{ rc_restart_max_delay_sec }}
+TimeoutStopSec=30
+{% for arg in rc_systemd_args %}
+{{ arg }}
+{% endfor %}
+{% if rc_state == 'running' %}
+
+[Install]
+WantedBy=default.target
+{% endif %}

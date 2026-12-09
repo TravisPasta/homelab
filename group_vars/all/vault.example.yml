@@ -1,0 +1,47 @@
+---
+# ============================================================================
+#  Template for group_vars/all/vault.yml, which is not committed.
+#
+#    cp group_vars/all/vault.example.yml group_vars/all/vault.yml
+#    $EDITOR group_vars/all/vault.yml
+#    ansible-vault encrypt group_vars/all/vault.yml   # key in .vaultkey
+#
+#  Every value below is a placeholder. A service whose secret is missing
+#  is either skipped (Renovate, the update run) or fails its deploy loudly.
+# ============================================================================
+
+# Read-only deploy key for the website repository (image_build clones it).
+vault_self_website_deploy_key: |
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  <deploy key>
+  -----END OPENSSH PRIVATE KEY-----
+
+# copyparty's one login.
+vault_copyparty_password: "<random>"
+
+# HedgeDoc. Never change the session secret: every browser would be signed out.
+vault_hedgedoc_db_password: "<random>"
+vault_hedgedoc_session_secret: "<random>"
+
+# CouchDB (Obsidian LiveSync): the server admin, the sync user, and the
+# secret that signs login cookies.
+vault_couchdb_admin_password: "<random>"
+vault_couchdb_obsidian_password: "<random>"
+vault_couchdb_secret: "<random>"
+
+vault_immich_db_password: "<random>"
+vault_grafana_admin_password: "<random>"
+
+# Fine-grained GitHub token for this repository only: Contents, Pull
+# requests, Issues and Commit statuses, read and write. Without it the
+# Renovate job is not installed.
+vault_renovate_github_token: "<github token>"
+
+# The Telegram bot that sends the weekly update summary, the watchdog and
+# Alertmanager's alerts. Without the token the update run is not installed.
+vault_tserver_telegram_token: "<bot token>"
+vault_tserver_telegram_chat_id: "<chat id>"
+
+# A copy of the restic repository's password (files/backup). Without it the
+# backup cannot be read.
+vault_restic_password: "<random>"

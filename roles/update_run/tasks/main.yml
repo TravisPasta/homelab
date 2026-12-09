@@ -1,0 +1,151 @@
+---
+# The weekly safe-update run and the hourly watchdog, as the service user.
+
+# --- Ansible on the server -----------------------------------------------------
+# A venv needs Ubuntu's python3-venv package, which only sudo can install.
+- name: Check that Python can create a venv
+  ansible.builtin.command: python3 -c "import ensurepip"
+  register: update_run_venv_support
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Stop if python3-venv is missing
+  ansible.builtin.fail:
+    msg: >-
+      python3-venv is not installed on {{ inventory_hostname }}. Run
+      `sudo apt install python3-venv` there once, then rerun --tags update-run.
+  when:
+    - update_run_venv_support.rc != 0
+    - not ansible_check_mode
+
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ update_run_dir }}", mode: "0755" }
+    - { path: "{{ update_run_config_dir }}", mode: "0700" }
+    - { path: "{{ update_run_state_dir }}", mode: "0700" }
+    - { path: "{{ update_run_bin_dir }}", mode: "0755" }
+    - { path: "{{ update_run_lib_dir }}", mode: "0755" }
+    - { path: "{{ update_run_home }}/.config/systemd/user", mode: "0755" }
+
+- name: Install the pinned ansible-core into its venv
+  ansible.builtin.pip:
+    name: "ansible-core=={{ update_run_ansible_core_version }}"
+    virtualenv: "{{ update_run_dir }}/venv"
+    virtualenv_command: python3 -m venv
+  when: update_run_venv_support.rc == 0
+
+- name: Install the pinned containers.podman collection
+  ansible.builtin.command:
+    argv:
+      - "{{ update_run_dir }}/venv/bin/ansible-galaxy"
+      - collection
+      - install
+      - "containers.podman=={{ update_run_podman_collection_version }}"
+      - -p
+      - "{{ update_run_dir }}/collections"
+  register: update_run_galaxy
+  changed_when: "'was installed successfully' in update_run_galaxy.stdout"
+  when: update_run_venv_support.rc == 0
+
+# --- Configuration ------------------------------------------------------------
+- name: Install the configuration
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ update_run_config_dir }}/{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: config.env.j2, dest: config.env, mode: "0644" }
+    - { src: ansible.cfg.j2, dest: ansible.cfg, mode: "0644" }
+    - { src: secrets.env.j2, dest: secrets.env, mode: "0600" }
+    - { src: ansible-secrets.yml.j2, dest: ansible-secrets.yml, mode: "0600" }
+  no_log: "{{ item.mode == '0600' }}"
+
+- name: Install the scripts
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: common.sh, dest: "{{ update_run_lib_dir }}/common.sh", mode: "0644" }
+    - { src: tserver-update, dest: "{{ update_run_bin_dir }}/tserver-update", mode: "0755" }
+    - { src: tserver-watchdog, dest: "{{ update_run_bin_dir }}/tserver-watchdog", mode: "0755" }
+
+# --- Units --------------------------------------------------------------------
+- name: Install the units
+  ansible.builtin.copy:
+    dest: "{{ update_run_home }}/.config/systemd/user/{{ item.name }}"
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: tserver-update.service
+      content: |
+        # Managed by Ansible (role update_run).
+        [Unit]
+        Description=Weekly safe-update run (deploys what Renovate merged)
+
+        [Service]
+        Type=oneshot
+        EnvironmentFile=%h/.config/tserver-update/secrets.env
+        ExecStart=%h/.local/bin/tserver-update
+        # Waiting for Renovate or the backup, plus a Jellyfin migration.
+        TimeoutStartSec=4h
+    - name: tserver-update.timer
+      content: |
+        # Managed by Ansible (role update_run). After Renovate (04:00) and the
+        # root tier (05:00), so it deploys what Renovate merged this morning.
+        [Unit]
+        Description=Weekly safe-update run
+
+        [Timer]
+        OnCalendar={{ update_run_schedule }}
+        Persistent=true
+
+        [Install]
+        WantedBy=timers.target
+    - name: tserver-watchdog.service
+      content: |
+        # Managed by Ansible (role update_run).
+        [Unit]
+        Description=Hourly watchdog: monitoring heartbeat, else backup, drives, failed units
+
+        [Service]
+        Type=oneshot
+        EnvironmentFile=%h/.config/tserver-update/secrets.env
+        ExecStart=%h/.local/bin/tserver-watchdog
+        TimeoutStartSec=10min
+    - name: tserver-watchdog.timer
+      content: |
+        # Managed by Ansible (role update_run).
+        [Unit]
+        Description=Hourly watchdog
+
+        [Timer]
+        OnCalendar={{ update_run_watchdog_schedule }}
+        Persistent=true
+
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  register: update_run_units
+
+# In --check the unit files were not really written on a first converge, so
+# systemd cannot know them yet; tolerated there, as rootless_container does.
+- name: Enable the timers
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    scope: user
+    daemon_reload: "{{ update_run_units.changed }}"
+    enabled: true
+    state: started
+  loop:
+    - tserver-update.timer
+    - tserver-watchdog.timer
+  register: update_run_timers
+  ignore_errors: true
+  failed_when: not ansible_check_mode and update_run_timers.failed

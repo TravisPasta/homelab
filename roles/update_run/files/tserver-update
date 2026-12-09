@@ -1,0 +1,654 @@
+#!/bin/bash
+# Weekly safe-update run. Managed by Ansible (role update_run).
+#
+# Deploys what is on main but not on the server -- the versions Renovate (or
+# you) merged into group_vars/all/versions.yml -- one service at a time:
+# pull the image, snapshot the service's data, deploy with Ansible, check its
+# health, and on failure restore the snapshot and go back to the old version.
+# A version that had to be rolled back is put on hold until a newer one
+# arrives. Then it sends the weekly Telegram summary.
+#
+# Usage: tserver-update [--dry-run] [--only NAME] [--no-notify]
+#   --dry-run    show what would be deployed and send the summary; change nothing
+#   --only NAME  deploy only this service (e.g. immich)
+#   --no-notify  print the summary instead of sending it
+#   --hold-test NAME     (testing) fail NAME's health check, to see a rollback
+#   --restore-test NAME  (testing) snapshot NAME, restore it at once, check health
+set -uo pipefail
+# shellcheck source=/dev/null
+source "$HOME/.local/lib/tserver-update/common.sh"
+
+DRY=0 ONLY="" HOLD_TEST="" RESTORE_TEST=""
+while [ $# -gt 0 ]; do
+	# shellcheck disable=SC2034 # NO_NOTIFY is read by notify() in common.sh
+	case $1 in
+	--dry-run) DRY=1 ;;
+	--only) ONLY=${2:?}; shift ;;
+	--no-notify) NO_NOTIFY=1 ;;
+	--hold-test) HOLD_TEST=${2:?}; shift ;;
+	--restore-test) RESTORE_TEST=${2:?}; shift ;;
+	*) sed -n '11,17s/^# \{0,1\}//p' "$0"; exit 2 ;;
+	esac
+	shift
+done
+
+exec 9>"$STATE_DIR/lock"
+flock -n 9 || { echo "another tserver-update is running"; exit 1; }
+
+DEPLOYED=() PROBLEMS=() HELD=() SKIPPED=() NOTES=() WHY="" COMMIT="" DRIFT=""
+SUMMARY_SENT=0
+on_exit() {
+	[ "$SUMMARY_SENT" = 1 ] && return
+	[ -n "$RESTORE_TEST" ] && return
+	notify loud "🔴 <b>$HOST_LABEL: the update run stopped unexpectedly</b>
+Nothing more was deployed. Log: <code>$(esc <<<"$LOG")</code>"
+}
+trap on_exit EXIT
+trap 'exit 143' TERM INT
+
+# --- helpers ------------------------------------------------------------------
+
+want_version() {
+	sed -n "s/^$1: \"\([^\"]*\)\".*/\1/p" "$REPO_DIR/group_vars/all/versions.yml" | head -n1
+}
+
+deployed_version() {
+	sed -n 's/^Image=.*:\([^:/]*\)$/\1/p' "$QUADLET_DIR/$1.container" 2>/dev/null | head -n1
+}
+
+wait_idle() {
+	local deadline=$((SECONDS + 5400)) u busy
+	while :; do
+		busy=""
+		unit_busy --user renovate.service && busy="renovate"
+		unit_busy --system tserver-backup.service && busy="$busy backup"
+		[ -z "$busy" ] && return 0
+		[ "$SECONDS" -ge "$deadline" ] && { log "still busy after 90 min:$busy"; return 1; }
+		[ "${u:-}" = "$busy" ] || log "waiting for:$busy"
+		u=$busy
+		sleep 30
+	done
+}
+
+# Shallow, sparse clone of main without group_vars/all/vault.yml. The token
+# goes in through the environment, never on a command line or into .git.
+sync_repo() {
+	local auth
+	auth="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+	if [ ! -d "$REPO_DIR/.git" ]; then
+		git init -q -b "$BRANCH" "$REPO_DIR" &&
+			git -C "$REPO_DIR" remote add origin "$REPO_URL" &&
+			git -C "$REPO_DIR" config core.sparseCheckout true &&
+			printf '/*\n!/group_vars/all/vault.yml\n' >"$REPO_DIR/.git/info/sparse-checkout" || return 1
+	fi
+	GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraHeader GIT_CONFIG_VALUE_0="$auth" \
+		git -C "$REPO_DIR" fetch -q --depth 1 origin "$BRANCH" >>"$LOG" 2>&1 || return 1
+	git -C "$REPO_DIR" checkout -q -B "$BRANCH" FETCH_HEAD >>"$LOG" 2>&1 &&
+		git -C "$REPO_DIR" reset -q --hard FETCH_HEAD >>"$LOG" 2>&1 || return 1
+	[ ! -e "$REPO_DIR/group_vars/all/vault.yml" ] || { log "vault.yml in the checkout; refusing"; return 1; }
+	COMMIT=$(git -C "$REPO_DIR" log -1 --format='%h %s')
+}
+
+# Ansible validates every role's arguments up front, under any --tags, and
+# that templates vault values this checkout deliberately lacks (the website
+# deploy keys and the like). Every vault name site.yml uses but the server was
+# not given gets a placeholder; deployed_placeholder makes sure none of them
+# ever reaches a deployed file. The value comes from config.env
+# (update_run_placeholder in group_vars/all/update_run.yml), and ansible_run
+# hands this very value to the roles that refuse it, so the two cannot differ
+# even when the checkout's group_vars has changed since update-run's deploy.
+PLACEHOLDER=${PLACEHOLDER:?config.env lacks PLACEHOLDER; deploy --tags update-run}
+PLACEHOLDERS_YML=$STATE_DIR/placeholders.yml
+
+write_placeholders() {
+	local have
+	have=$(grep -oE '^vault_[a-z0-9_]+' "$SECRETS_YML")
+	grep -rhoE 'vault_[a-z0-9_]+' "$REPO_DIR/site.yml" "$REPO_DIR/roles" "$REPO_DIR/inventory" |
+		sort -u | grep -vxF "$have" | sed "s/.*/&: \"$PLACEHOLDER\"/" >"$PLACEHOLDERS_YML"
+}
+
+deployed_placeholder() {
+	grep -rlsF "$PLACEHOLDER" "$QUADLET_DIR" "$HOME/.config/homelab" "$HOME/.config/systemd/user"
+}
+
+ansible_run() {
+	ANSIBLE_CONFIG=$ANSIBLE_CFG "$VENV/bin/ansible-playbook" "$REPO_DIR/site.yml" \
+		-l "$HOST_LABEL" -e ansible_connection=local \
+		-e "ansible_python_interpreter=$VENV/bin/python" \
+		-e "@$PLACEHOLDERS_YML" -e "@$SECRETS_YML" \
+		-e "update_run_placeholder=$PLACEHOLDER" "$@"
+}
+
+deploy() {
+	local tag=$1
+	shift
+	log "ansible-playbook --tags $tag $*"
+	ansible_run --tags "$tag" "$@" >>"$LOG" 2>&1
+}
+
+# The version the running app reports, or nothing.
+app_version() {
+	local name=$1 kind=$2 port=$3 api=$4 data=$5
+	case $kind in
+	jellyfin)
+		[ "$(curl -sf -m 10 "http://127.0.0.1:$port/health")" = Healthy ] || return 1
+		curl -sf -m 10 "http://127.0.0.1:$port/System/Info/Public" | jq -r '.Version // empty'
+		;;
+	homeassistant)
+		# The frontend answers, and HA wrote the version it runs into its
+		# config dir (it does that once the config is migrated).
+		[ "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$port/manifest.json")" = 200 ] || return 1
+		cat "$data/.HA_VERSION" 2>/dev/null
+		;;
+	immich)
+		[ "$(curl -sf -m 10 "http://127.0.0.1:$port/api/server/ping" | jq -r '.res // empty')" = pong ] || return 1
+		curl -sf -m 10 "http://127.0.0.1:$port/api/server/version" | jq -r '"v\(.major).\(.minor).\(.patch)"'
+		;;
+	hedgedoc)
+		[ "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$port/status")" = 200 ] || return 1
+		podman exec "$name" node -p 'require("/hedgedoc/package.json").version' 2>/dev/null
+		;;
+	couchdb)
+		# /_up is the one path open without a login. The rest needs the
+		# admin, whose name and password the container has in its
+		# environment; handed to curl on stdin (quoted for its config
+		# syntax), never on its command line.
+		[ "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$port/_up")" = 200 ] || return 1
+		[ -n "$api" ] || return 1
+		local auth
+		auth=$(podman exec "$name" sh -c 'printf "%s:%s" "$COUCHDB_USER" "$COUCHDB_PASSWORD"' 2>/dev/null) || return 1
+		auth=${auth//\\/\\\\}
+		auth=${auth//\"/\\\"}
+		# The database the devices sync with must open, not just the server
+		# answer: GET /<db> reads its shards.
+		printf 'user = "%s"\n' "$auth" | curl -sf -o /dev/null -m 10 -K - "http://127.0.0.1:$port/$api" || return 1
+		printf 'user = "%s"\n' "$auth" | curl -sf -m 10 -K - "http://127.0.0.1:$port/" | jq -r '.version // empty'
+		;;
+	vaultwarden)
+		[ "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$port/alive")" = 200 ] || return 1
+		curl -sf -m 10 "http://127.0.0.1:$port/api/version" | jq -r '. // empty'
+		;;
+	copyparty)
+		[ "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://$LAN_IP:$port/")" = 200 ] || return 1
+		podman exec "$name" python3 -m copyparty --version 2>/dev/null |
+			sed -n 's/^copyparty v\([^ ]*\).*/\1/p'
+		;;
+	grafana)
+		curl -sf -m 10 "http://127.0.0.1:$port/api/health" |
+			jq -r 'select(.database == "ok") | .version // empty'
+		;;
+	metrics)
+		# Prometheus and the exporters: <api>_build_info{...,version="..."}.
+		curl -sf -m 10 "http://127.0.0.1:$port/metrics" |
+			sed -n "s/^${api}_build_info{.*version=\"\([^\"]*\)\".*/\1/p" | head -n1
+		;;
+	esac
+}
+
+version_matches() { # kind reported wanted
+	case $1 in
+	jellyfin) [ "$2" = "$3" ] || [[ $2 == "$3".* ]] ;;
+	# Image tags start with v (v3.15.1); some report the bare version.
+	metrics | grafana) [ "${2#v}" = "${3#v}" ] ;;
+	*) [ "$2" = "$3" ] ;;
+	esac
+}
+
+log_errors() { # kind unit since
+	local re
+	case $1 in
+	jellyfin) re='\[FTL\]|[Mm]igration.*(failed|[Ee]xception)' ;;
+	# Not [ERROR]: Vaultwarden logs every failed login at that level.
+	vaultwarden) re='panicked|[Mm]igration.*([Ff]ail|[Ee]rror)|Error loading config' ;;
+	# Not connection errors: the app may start a moment before Postgres is up.
+	hedgedoc) re='SequelizeDatabaseError|[Mm]igration.*([Ff]ail|[Ee]rror)|uncaughtException' ;;
+	# Not [error]: a fresh volume logs some on first start, and every bad
+	# login from a device lands there too.
+	couchdb) re='\[(critical|alert|emergency)\]' ;;
+	# Not ERROR: Immich logs routine thumbnail and metadata failures at that level.
+	immich) re='[Mm]igration.*([Ff]ail|[Ee]rror)|uncaughtException|Unhandled' ;;
+	grafana) re='level=(crit|fatal)|logger=migrator.*level=error' ;;
+	# Not ERROR: integrations log routine connection problems at that level.
+	homeassistant) re='Setup failed for|Error during setup of component|Unable to prepare setup for domain' ;;
+	*) return 0 ;;
+	esac
+	journalctl --user -u "$2" --since "@$3" --no-pager -o cat 2>/dev/null | grep -E "$re" | head -n3
+}
+
+# healthy NAME KIND IMAGE VERSION SINCE PORT API DATA -- sets WHY on failure.
+healthy() {
+	local name=$1 kind=$2 image=$3 ver=$4 since=$5 port=$6 api=$7 data=$8
+	local got="" deadline=$((SECONDS + 600)) r1 r2 bad
+	WHY=""
+	if [ "$HOLD_TEST" = "$name" ]; then
+		WHY="forced failure (--hold-test)"
+		return 1
+	fi
+	bad=$(deployed_placeholder)
+	if [ -n "$bad" ]; then
+		WHY="a vault value the server lacks was deployed as a placeholder (in $(paste -sd' ' <<<"$bad")); add it to update_run_ansible_secrets"
+		return 1
+	fi
+	if [ "$kind" = job ]; then
+		got=$(podman run --rm "$image:$ver" --version 2>>"$LOG" | tail -n1)
+		[ "$got" = "$ver" ] && return 0
+		WHY="--version printed '${got:-nothing}'"
+		return 1
+	fi
+	while [ "$SECONDS" -lt "$deadline" ]; do
+		if systemctl --user is-active -q "$name.service"; then
+			got=$(app_version "$name" "$kind" "$port" "$api" "$data") &&
+				version_matches "$kind" "$got" "$ver" && break
+		fi
+		sleep 10
+	done
+	if ! version_matches "$kind" "$got" "$ver"; then
+		WHY="not up on $ver after 10 min (it reports '${got:-nothing}')"
+		# app_version reports nothing both when CouchDB is down and when only
+		# the login or the database fails; tell the two apart.
+		if [ "$kind" = couchdb ] && [ -z "$got" ] &&
+			[ "$(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://127.0.0.1:$port/_up")" = 200 ]; then
+			WHY="CouchDB answers on $port, but the admin login or opening the database '$api' fails"
+		fi
+		return 1
+	fi
+	r1=$(systemctl --user show -p NRestarts --value "$name.service")
+	sleep 60
+	r2=$(systemctl --user show -p NRestarts --value "$name.service")
+	if ! systemctl --user is-active -q "$name.service" || [ "$r1" != "$r2" ]; then
+		WHY="it restarted during the 60 s stability check"
+		return 1
+	fi
+	bad=$(log_errors "$kind" "$name.service" "$since")
+	if [ -n "$bad" ]; then
+		WHY="errors in its log: $(head -n1 <<<"$bad" | cut -c1-200)"
+		return 1
+	fi
+	log "$name healthy on $got"
+}
+
+# Stop a service; HedgeDoc's database goes too, so its files are consistent.
+stop_service() { # name kind
+	systemctl --user stop "$1.service" || return 1
+	[ "$2" = hedgedoc ] && { systemctl --user stop "$1-db.service" || return 1; }
+	[ "$2" = immich ] && { systemctl --user stop immich_machine_learning.service immich_postgres.service || return 1; }
+	return 0
+}
+
+# Start it again; dependencies (the databases) come up
+# through Requires=, but Immich's machine learning is a
+# separate unit.
+start_service() { # name kind
+	systemctl --user start "$1.service"
+	[ "$2" = immich ] && systemctl --user start immich_machine_learning.service
+	return 0
+}
+
+# Where a service's snapshots go. Home Assistant's hold every token and key
+# it has, so not on the NTFS drive (readable by every user): on the internal
+# disk, in the private state dir.
+snap_dir() {
+	case $1 in
+	homeassistant) echo "$STATE_DIR/private-snapshots/$1" ;;
+	*) echo "$SNAPSHOT_DIR/$1" ;;
+	esac
+}
+
+volume_path() {
+	podman volume inspect "$1" --format '{{.Mountpoint}}'
+}
+
+# Stop the service and archive its data; prints the archive path. Media
+# covers, logs and the apps' own backup zips are left out (rebuilt or not
+# needed); so are Jellyfin's metadata images (1.7 GB, downloaded again).
+snapshot() { # name kind data version
+	local dir f
+	dir=$(snap_dir "$1")
+	f="$dir/$1-$4-$(date -u +%Y%m%d-%H%M%S).tar.gz"
+	# shellcheck disable=SC2174 # the parent exists; only the leaf needs 0700
+	mkdir -p -m 0700 "$dir" || return 1
+	stop_service "$1" "$2" || return 1
+	case $2 in
+	jellyfin)
+		podman unshare tar -C "$(volume_path "$3")" -czf "$f" \
+			--exclude=./metadata --exclude='./.failed-*' .
+		;;
+	vaultwarden)
+		podman unshare tar -C "$3" -czf "$f" --exclude=./icon_cache --exclude=./tmp \
+			--exclude='./.failed-*' .
+		;;
+	hedgedoc | couchdb)
+		podman unshare tar -C "$(volume_path "$3")" -czf "$f" --exclude='./.failed-*' .
+		;;
+	grafana)
+		# Its database; the plugins it downloads by itself are left out.
+		podman unshare tar -C "$(volume_path "$3")" -czf "$f" --exclude='./.failed-*' \
+			--exclude=./plugins .
+		;;
+	immich)
+		podman unshare tar -C "$3" -czf "$f" --exclude='./.failed-*' .
+		;;
+	homeassistant)
+		# Not its own backups (copies of this), logs, caches and TTS files.
+		podman unshare tar -C "$3" -czf "$f" --exclude='./.failed-*' --exclude=./backups \
+			--exclude='./home-assistant.log*' --exclude=./tts --exclude=./.cache --exclude=./deps .
+		;;
+	esac >>"$LOG" 2>&1 || { rm -f "$f"; return 1; }
+	log "snapshot $f ($(du -h "$f" | cut -f1))"
+	echo "$f"
+}
+
+# Put a snapshot back. What the failed version left is moved aside into
+# .failed-<time>, not deleted, so it can still be looked at.
+restore() { # kind data archive
+	local ts
+	ts=$(date -u +%Y%m%d-%H%M%S)
+	case $1 in
+	jellyfin)
+		podman unshare sh -c 'mkdir -p "$1/.failed-$3" &&
+			for d in data config root plugins; do [ -e "$1/$d" ] && mv "$1/$d" "$1/.failed-$3/"; done
+			tar -C "$1" -xzf "$2"' _ "$(volume_path "$2")" "$3" "$ts"
+		;;
+	homeassistant)
+		# Its own backups stay where they are.
+		podman unshare sh -c 'mkdir -p "$1/.failed-$3" &&
+			find "$1" -mindepth 1 -maxdepth 1 ! -name ".failed-*" ! -name backups -exec mv -t "$1/.failed-$3" {} +
+			tar -C "$1" -xzf "$2"' _ "$2" "$3" "$ts"
+		;;
+	vaultwarden | hedgedoc | couchdb | immich | grafana)
+		local dir=$2
+		case $1 in hedgedoc | couchdb | grafana) dir=$(volume_path "$2") ;; esac
+		podman unshare sh -c 'mkdir -p "$1/.failed-$3" &&
+			find "$1" -mindepth 1 -maxdepth 1 ! -name ".failed-*" -exec mv -t "$1/.failed-$3" {} +
+			tar -C "$1" -xzf "$2"' _ "$dir" "$3" "$ts"
+		;;
+	esac >>"$LOG" 2>&1
+}
+
+prune_snapshots() {
+	local dir
+	dir=$(snap_dir "$1")
+	# shellcheck disable=SC2012
+	ls -1t "$dir"/*.tar.gz 2>/dev/null | tail -n +$((SNAPSHOT_KEEP + 1)) | while read -r f; do
+		rm -f -- "$f" && log "pruned old snapshot $f"
+	done
+}
+
+# --- one service ----------------------------------------------------------------
+
+update_one() {
+	local name=$1 var=$2 tag=$3 image=$4 kind=$5 port=$6 api=$7 data=$8 old=$9 new=${10}
+	local snap="" since lines restored=""
+	log "== $name $old -> $new"
+
+	lines=$(wc -l <"$LOG")
+	if ! podman pull -q "$image:$new" >>"$LOG" 2>&1 ||
+		{ [ "$kind" = immich ] && ! podman pull -q "ghcr.io/immich-app/immich-machine-learning:$new" >>"$LOG" 2>&1; }; then
+		# A full disk is the server's problem, not this image's: everything
+		# after it would be deployed onto that disk too, so the rest waits.
+		if grep -qi 'no space left on device' <<<"$(tail -n +"$((lines + 1))" "$LOG")"; then
+			PROBLEMS+=("🔴 $name $new: the image could not be pulled, the server's disk is full; nothing changed, and the services after it wait for next week")
+			return 1
+		fi
+		# Anything else (tag gone, registry down) is this image's: nothing
+		# touched, so like a failed dry run it holds no one else back.
+		PROBLEMS+=("⚠️ $name $new: the image could not be pulled; nothing changed, retried next week")
+		SKIPPED+=("$name")
+		return 2
+	fi
+	# A dry run first, while the old version still runs untouched: a secret
+	# the server lacks (rootless_container and couchdb_livesync refuse the
+	# placeholder, naming update_run_ansible_secrets) or any other playbook
+	# error stops the update here, before the service is stopped for its
+	# snapshot. A failure later would leave it stopped: the rollback's deploy
+	# fails the same way.
+	# Returns 2, not 1: nothing was touched, so the services after it are
+	# still updated (1 holds them back for the week). No hold either: it is
+	# retried, and reported, every week until fixed.
+	lines=$(wc -l <"$LOG")
+	if ! deploy "$tag" --check; then
+		# Only this dry run's output, not earlier runs of the day; a here-string,
+		# not a pipe, which pipefail would fail when grep -q exits early.
+		if grep -q update_run_ansible_secrets <<<"$(tail -n +"$((lines + 1))" "$LOG")"; then
+			PROBLEMS+=("⚠️ $name $new: a secret it needs is missing on the server (add it to update_run_ansible_secrets, deploy --tags update-run); nothing was touched, retried next week")
+		else
+			PROBLEMS+=("⚠️ $name $new: a dry run of its deploy failed (see the log); nothing was touched, retried next week")
+		fi
+		SKIPPED+=("$name")
+		return 2
+	fi
+	if [ "$kind" != job ] && [ "$kind" != copyparty ] && [ "$kind" != metrics ]; then
+		if ! snap=$(snapshot "$name" "$kind" "$data" "$old"); then
+			start_service "$name" "$kind"
+			PROBLEMS+=("⚠️ $name $new: the snapshot failed, so it was not updated; retried next week")
+			return 1
+		fi
+	fi
+
+	since=$(date +%s)
+	# WHY is only set by healthy(); a failed deploy never reaches it, and the
+	# previous service's reason must not be reported as this one's.
+	WHY=""
+	if deploy "$tag" && healthy "$name" "$kind" "$image" "$new" "$since" "$port" "$api" "$data"; then
+		DEPLOYED+=("✅ $name $old → $new")
+		[ "$kind" = jellyfin ] && [ "${old%%.*}" != "${new%%.*}" ] &&
+			NOTES+=("Jellyfin moved to $new: run a full library scan if its release notes ask for one.")
+		[ -n "$snap" ] && prune_snapshots "$name"
+		return 0
+	fi
+
+	local why=$WHY
+	log "$name $new failed: ${why:-ansible-playbook failed, see above}; rolling back to $old"
+	echo "$new" >"$STATE_DIR/holds/$name"
+	# Never restore under a running service: it would write over the
+	# restored files, or keep running on them half replaced.
+	if [ "$kind" != job ] && ! stop_service "$name" "$kind"; then
+		log "$name could not be stopped for the rollback; nothing restored or redeployed"
+		PROBLEMS+=("🆘 $name $new failed (${why:-the deploy failed}) and could not be stopped for the rollback: nothing was restored or redeployed, $new may still be running. Snapshot: ${snap:-none}")
+		return 1
+	fi
+	if [ -n "$snap" ]; then
+		if restore "$kind" "$data" "$snap"; then restored=yes; else restored=no; log "restore of $snap FAILED"; fi
+	fi
+	since=$(date +%s)
+	WHY="its deploy failed, see the log"
+	if deploy "$tag" -e "$var=$old" && HOLD_TEST="" healthy "$name" "$kind" "$image" "$old" "$since" "$port" "$api" "$data"; then
+		if [ "$restored" = no ]; then
+			PROBLEMS+=("🆘 $name $new failed (${why:-the deploy failed}) and $old runs again, BUT restoring its snapshot failed: its data may be partly the new version's. Snapshot: $snap. $new is on hold.")
+		else
+			PROBLEMS+=("🔴 $name $new failed (${why:-the deploy failed}) and was rolled back: $old runs again${snap:+, its data restored from the snapshot}. $new is on hold.")
+		fi
+	else
+		PROBLEMS+=("🆘 $name $new failed (${why:-the deploy failed}) AND the rollback to $old did not come up healthy ($WHY)$([ "$restored" = no ] && echo '; restoring its snapshot failed too'). The service may be down. Snapshot: ${snap:-none}")
+	fi
+	return 1
+}
+
+# --- summary --------------------------------------------------------------------
+
+open_prs() {
+	curl -sf -m 20 -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" \
+		"https://api.github.com/repos/$GITHUB_REPO/pulls?state=open&per_page=50" |
+		jq -r '.[] | select(.head.ref | startswith("renovate/"))
+			| [ (if any(.labels[]; .name == "manual-on-server") then "manual"
+			     elif any(.labels[]; .name == "needs-review") then "review" else "other" end),
+			    (.title | sub("^Update (dependency )?"; "") | sub("^[^ ]*/"; "") | sub(" Docker tag to "; " → ")),
+			    .html_url, (.number | tostring) ] | @tsv'
+}
+
+# Renovate exits 0 even when it refuses to work: an invalid renovate.json
+# stopped it from 2026-11-02 for three weeks, and no unit failed. Its last
+# run's "result" from the journal instead (it runs daily); anything but done
+# or automerged means no PRs and no merges.
+renovate_problem() {
+	local result
+	result=$(journalctl --user -u renovate.service --since -3d -o cat --no-pager 2>/dev/null |
+		sed -n 's/^ *"result": "\([^"]*\)".*/\1/p' | tail -n1)
+	case $result in
+	done | automerged) ;;
+	"") echo "Renovate finished no run in the last 3 days" ;;
+	*) echo "Renovate's last run ended with '$result': no PRs or merges until that is fixed (journalctl --user -u renovate.service)" ;;
+	esac
+}
+
+build_summary() {
+	local level=green body="" l pr_review="" pr_manual="" kind title url num
+
+	[ "${#HELD[@]}" -gt 0 ] && level=yellow
+	read_backup_status
+	local backup_line
+	if [ "$BACKUP_RESULT" = ok ] && [ "$BACKUP_AGE_H" -le "$BACKUP_MAX_AGE_H" ]; then
+		backup_line="ok, ${BACKUP_AGE_H} h ago"
+	else
+		backup_line="⚠️ $BACKUP_RESULT, ${BACKUP_AGE_H} h ago $(cut -c1-120 <<<"$BACKUP_DETAIL")"
+		level=yellow
+	fi
+	local disks="" d p
+	while read -r d p; do
+		[ "$p" = unmounted ] && { disks+=" · ⚠️ $(basename "$d") NOT MOUNTED"; level=yellow; continue; }
+		[ "$p" -ge "$DISK_WARN" ] && { p="⚠️$p"; level=yellow; }
+		disks+=" · $([ "$d" = / ] && echo / || basename "$d") $p%"
+	done < <(disk_usage)
+	local failed
+	failed=$(failed_units | paste -sd, - | sed 's/,/, /g')
+	[ -n "$failed" ] && level=yellow
+	local renovate
+	renovate=$(renovate_problem)
+	[ -n "$renovate" ] && level=yellow
+	[ "${#PROBLEMS[@]}" -gt 0 ] && level=red
+
+	while IFS=$'\t' read -r kind title url num; do
+		[ -n "$num" ] || continue
+		l="$(esc <<<"$title") <a href=\"$url\">#$num</a>"
+		case $kind in manual) pr_manual+=$'\n'"• $l" ;; *) pr_review+=$'\n'"• $l" ;; esac
+	done < <(open_prs)
+
+	local apt_n apt_line
+	apt_n=$(apt list --upgradable 2>/dev/null | grep -c upgradable)
+	apt_line="$apt_n apt updates pending (security ones install themselves)"
+	[ -e /var/run/reboot-required ] && apt_line+=", ⚠️ reboot required" || apt_line+=", no reboot needed"
+
+	case $level in green) l=🟢 ;; yellow) l=🟡 ;; red) l=🔴 ;; esac
+	body="$l <b>$HOST_LABEL weekly — $(date +'%a %-d %b')</b>"
+	[ "$DRY" = 1 ] && body+=" <i>(dry run: nothing was changed)</i>"
+	body+=$'\n'
+	if [ "${#PROBLEMS[@]}" -gt 0 ]; then
+		for l in "${PROBLEMS[@]}"; do body+="$(esc <<<"$l")"$'\n'; done
+	fi
+	if [ "${#DEPLOYED[@]}" -gt 0 ]; then
+		for l in "${DEPLOYED[@]}"; do body+="$(esc <<<"$l")"$'\n'; done
+	elif [ "${#PROBLEMS[@]}" -eq 0 ]; then
+		body+="▫️ Nothing new to deploy"$'\n'
+	fi
+	for l in "${HELD[@]}"; do body+="⏸ $(esc <<<"$l")"$'\n'; done
+	[ -n "$pr_review" ] && body+=$'\n'"<b>Waiting for your review:</b>$pr_review"$'\n'
+	[ -n "$pr_manual" ] && body+=$'\n'"<b>Update by hand, then merge:</b>$pr_manual"$'\n'
+	for l in "${NOTES[@]}"; do body+="ℹ️ $(esc <<<"$l")"$'\n'; done
+	body+=$'\n'"Backup: $(esc <<<"$backup_line")"$'\n'
+	body+="Disks:${disks# ·}"$'\n'
+	[ -n "$failed" ] && body+="⚠️ Failed units: $(esc <<<"$failed")"$'\n'
+	[ -n "$renovate" ] && body+="⚠️ $(esc <<<"$renovate")"$'\n'
+	body+="Host: $apt_line"$'\n'
+	[ -n "${DRIFT:-}" ] && body+="$(esc <<<"$DRIFT")"$'\n'
+	body+="<i>main @ $(esc <<<"${COMMIT:-?}" | cut -c1-60)</i>"
+	SUMMARY_LEVEL=$level
+	SUMMARY=$body
+}
+
+# --- main -----------------------------------------------------------------------
+
+# Proves the snapshot and restore path on the version that runs now: nothing
+# changes but a copy of the data moved aside into .failed-<time>.
+if [ -n "$RESTORE_TEST" ]; then
+	SUMMARY_SENT=1
+	for entry in "${SERVICES[@]}"; do
+		IFS='|' read -r name var tag image kind port api data <<<"$entry"
+		[ "$name" = "$RESTORE_TEST" ] || continue
+		case $kind in jellyfin | vaultwarden | hedgedoc | couchdb | immich | grafana | homeassistant) ;; *) echo "$name has no snapshot"; exit 2 ;; esac
+		cur=$(deployed_version "$name")
+		snap=$(snapshot "$name" "$kind" "$data" "$cur") || { start_service "$name" "$kind"; echo "snapshot failed"; exit 1; }
+		restore "$kind" "$data" "$snap" || { echo "RESTORE FAILED, see $LOG"; exit 1; }
+		since=$(date +%s)
+		start_service "$name" "$kind"
+		if healthy "$name" "$kind" "$image" "$cur" "$since" "$port" "$api" "$data"; then
+			log "restore test passed: $name back on $cur from $snap"
+			prune_snapshots "$name"
+			exit 0
+		fi
+		log "restore test FAILED: $WHY"
+		exit 1
+	done
+	echo "unknown service $RESTORE_TEST"
+	exit 2
+fi
+
+log "start${ONLY:+ (only $ONLY)}$([ "$DRY" = 1 ] && echo ' (dry run)')"
+wait_idle || PROBLEMS+=("⚠️ Renovate, the backup or the root tier was still running after 90 min; deployed anyway")
+if ! sync_repo; then
+	PROBLEMS+=("🔴 Could not fetch main from GitHub; nothing was deployed (see the log)")
+else
+	log "main is at $COMMIT"
+	write_placeholders
+	failed_once=0
+	for entry in "${SERVICES[@]}"; do
+		IFS='|' read -r name var tag image kind port api data <<<"$entry"
+		[ -n "$ONLY" ] && [ "$ONLY" != "$name" ] && continue
+		new=$(want_version "$var")
+		old=$(deployed_version "$name")
+		if [ -z "$new" ] || [ -z "$old" ]; then
+			PROBLEMS+=("⚠️ $name: cannot tell its version (main: '${new:-?}', server: '${old:-?}'); skipped")
+			continue
+		fi
+		if [ "$new" = "$old" ]; then
+			rm -f "$STATE_DIR/holds/$name"
+			continue
+		fi
+		if [ "$(cat "$STATE_DIR/holds/$name" 2>/dev/null)" = "$new" ]; then
+			HELD+=("$name $new is on hold after a failed update; $old keeps running. Delete $STATE_DIR/holds/$name to retry it")
+			continue
+		fi
+		if [ "$DRY" = 1 ]; then
+			DEPLOYED+=("➡️ would deploy $name $old → $new")
+			continue
+		fi
+		if [ "$failed_once" = 1 ]; then
+			HELD+=("$name $old → $new waits for next week (an earlier update this run failed)")
+			continue
+		fi
+		# 1: it failed after touching something (snapshot, deploy, rollback),
+		# so the rest waits for next week; 2: its pull or dry run failed,
+		# nothing touched, the rest goes on.
+		update_one "$name" "$var" "$tag" "$image" "$kind" "$port" "$api" "$data" "$old" "$new"
+		[ "$?" = 1 ] && failed_once=1
+	done
+
+	# Does the server now match main for every service this run manages?
+	if [ "$DRY" = 0 ] && [ -z "$ONLY" ]; then
+		tags=$(printf '%s\n' "${SERVICES[@]}" | cut -d'|' -f3 | paste -sd, -)
+		out=$(ansible_run --check --tags "$tags" 2>&1)
+		rc=$?
+		echo "$out" >>"$LOG"
+		changed=$(sed -n 's/.* changed=\([0-9]*\).*/\1/p' <<<"$out" | tail -n1)
+		failed=$(sed -n 's/.* failed=\([0-9]*\).*/\1/p' <<<"$out" | tail -n1)
+		# A failed task ends the play for the host: everything after it went
+		# unchecked, so changed=0 then proves nothing.
+		if [ "$rc" != 0 ] || [ "${failed:-0}" != 0 ]; then
+			DRIFT="⚠️ Could not compare the server with main: the check run failed (see the log)"
+		elif [ "$changed" = 0 ]; then
+			DRIFT="Server matches main ✓"
+		elif [ -n "$changed" ]; then
+			DRIFT="⚠️ Server differs from main in $changed task(s)$([ "$((${#HELD[@]} + ${#SKIPPED[@]}))" -gt 0 ] && echo ', held or skipped updates included')"
+		else
+			DRIFT="⚠️ Could not compare the server with main (see the log)"
+		fi
+	fi
+fi
+
+build_summary
+log "summary ($SUMMARY_LEVEL)"
+if [ "$SUMMARY_LEVEL" = green ]; then notify quiet "$SUMMARY"; else notify loud "$SUMMARY"; fi
+SUMMARY_SENT=1
+# Keep eight weeks of logs.
+find "$STATE_DIR/logs" -name '*.log' -mtime +56 -delete
+# Problems were reported above; a failed unit on top would only alert twice.
+exit 0

@@ -1,0 +1,37 @@
+---
+rc_state: running
+rc_ports: []
+rc_volumes: []
+rc_networks: []
+rc_create_network: false
+rc_config_files: []
+rc_secret_config_files: []
+rc_environment: {}
+rc_secret_environment: {}
+rc_user: ""
+rc_userns: ""
+rc_unit_args: []
+rc_podman_args: []
+rc_systemd_args: []
+rc_autoupdate: false
+
+# systemd exponential restart backoff: 1 s, growing over 10 restarts to
+# 12 h, so a service that stays broken is retried less and less often (and
+# ServiceDown says so) instead of hammering away.
+#
+# The counter is per unit, but systemd never lowers it by itself (not even
+# `systemctl restart` did, seen 2026-11-03), so crashes from weeks ago would
+# lengthen today's wait: a container that exited every night once waited
+# 48 min after a week. tserver-metrics (role monitoring) clears
+# a unit's counter once it has run for an hour, so each outage starts at 1 s.
+rc_restart_policy: on-failure
+rc_restart_sec: "1s"
+rc_restart_steps: 10
+rc_restart_max_delay_sec: "12h"
+rc_start_limit_interval_sec: "0"
+
+# Deployment-specific config files templated by rc_config_files.
+rc_config_dir: "{{ ansible_facts.env.HOME }}/.config/homelab"
+
+# Rootless Quadlet lives under the service user's config, not /etc.
+rc_quadlet_dir: "{{ ansible_facts.env.HOME }}/.config/containers/systemd"

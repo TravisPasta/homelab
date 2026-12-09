@@ -1,0 +1,20 @@
+---
+# Dynamic DNS for the names in ddns_domains (host_vars), checked every minute.
+# See roles/ddns/files/tserver-ddns.
+
+# The public IPv4 address is read from the Fritz!Box over UPnP ("Statusinfor-
+# mationen über UPnP übertragen" must stay on), the IPv6 address from the
+# server's own interface.
+ddns_fritzbox: "192.168.1.1"
+ddns_interface: "{{ primary_interface }}"
+
+# porkbun-ddns (pip, user-installed) and its per-domain config files with the
+# Porkbun API keys; the role only checks they exist and makes them 0600.
+ddns_porkbun_bin: "{{ ansible_facts.env.HOME }}/.local/bin/porkbun-ddns"
+ddns_config_dir: "{{ data_root }}/porkbun-ddns"
+
+# Porkbun is also called when nothing changed, after this many hours: a safety
+# net if a record was edited by hand.
+ddns_resync_hours: 6
+
+ddns_textfile_dir: "{{ monitoring_textfile_dir }}"

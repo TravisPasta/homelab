@@ -1,0 +1,75 @@
+---
+# What the monitoring stack needs besides its containers (those are
+# rootless_container entries in site.yml): the provisioned Grafana
+# dashboards, and tserver-metrics with its timer. Settings are in
+# group_vars/all/monitoring.yml.
+
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ monitoring_textfile_dir }}"
+    - "{{ monitoring_dashboards_dir }}"
+    - "{{ ansible_facts.env.HOME }}/.local/bin"
+    - "{{ ansible_facts.env.HOME }}/.config/systemd/user"
+
+# Grafana re-reads this directory every 30 s; no restart needed.
+- name: Install the Grafana dashboards
+  ansible.builtin.copy:
+    src: dashboards/
+    dest: "{{ monitoring_dashboards_dir }}/"
+    mode: "0644"
+
+- name: Install tserver-metrics
+  ansible.builtin.copy:
+    src: tserver-metrics
+    dest: "{{ ansible_facts.env.HOME }}/.local/bin/tserver-metrics"
+    mode: "0755"
+
+- name: Install the tserver-metrics units
+  ansible.builtin.copy:
+    dest: "{{ ansible_facts.env.HOME }}/.config/systemd/user/{{ item.name }}"
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: tserver-metrics.service
+      content: |
+        # Managed by Ansible (role monitoring).
+        [Unit]
+        Description=Write tserver's own metrics for node_exporter
+
+        [Service]
+        Type=oneshot
+        ExecStart=%h/.local/bin/tserver-metrics {{ monitoring_textfile_dir }}
+        TimeoutStartSec=50s
+    - name: tserver-metrics.timer
+      content: |
+        # Managed by Ansible (role monitoring).
+        [Unit]
+        Description=tserver-metrics every minute
+
+        [Timer]
+        OnBootSec=1min
+        OnUnitActiveSec=1min
+        AccuracySec=5s
+
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  register: monitoring_units
+
+# In --check the unit files were not really written on a first converge, so
+# systemd cannot know them yet; tolerated there, as rootless_container does.
+- name: Enable the tserver-metrics timer
+  ansible.builtin.systemd_service:
+    name: tserver-metrics.timer
+    scope: user
+    daemon_reload: "{{ monitoring_units.changed }}"
+    enabled: true
+    state: started
+  register: monitoring_timer
+  ignore_errors: true
+  failed_when: not ansible_check_mode and monitoring_timer.failed

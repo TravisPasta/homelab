@@ -1,0 +1,28 @@
+# Managed by Ansible (files/monitoring/grafana-datasources.yml.j2).
+# Fixed uids, which the provisioned dashboards refer to. No Alertmanager
+# datasource: Grafana's alerting is switched off (site.yml), and the
+# datasource is only of use there. prune removes it from the database.
+apiVersion: 1
+
+prune: true
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:{{ monitoring_prometheus_port }}
+    isDefault: true
+    editable: false
+    jsonData:
+      timeInterval: 30s
+
+  - name: Loki
+    uid: loki
+    type: loki
+    access: proxy
+    url: http://127.0.0.1:{{ monitoring_loki_port }}
+    editable: false
+    jsonData:
+      maxLines: 5000
+

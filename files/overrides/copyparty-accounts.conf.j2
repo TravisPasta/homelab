@@ -1,0 +1,8 @@
+# Managed by Ansible (homelab, site.yml). Manual edits are overwritten.
+# Written 0600 by rootless_container (rc_secret_config_files): it holds the
+# login. copyparty loads every /cfg/*.conf, so this sits beside copyparty.conf.
+# It lives here and not in an env var because copyparty only expands env vars
+# in paths and volflags, never in account passwords.
+
+[accounts]
+  {{ copyparty_user }}: {{ vault_copyparty_password }}

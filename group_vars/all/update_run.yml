@@ -1,0 +1,6 @@
+---
+# What the server-side update run (roles/update_run, tserver-update) puts in
+# place of every vault value the server was not given. Defined once: the
+# script gets it through config.env, and the roles that refuse it
+# (rootless_container, couchdb_livesync) read it from here.
+update_run_placeholder: "__not_on_this_server__"

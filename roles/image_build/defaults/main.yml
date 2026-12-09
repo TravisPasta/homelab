@@ -1,0 +1,11 @@
+---
+ib_dockerfile: "Dockerfile"
+ib_context: "."
+ib_force_rebuild: false
+ib_tag_with_commit: false
+ib_keep_images: 0
+ib_overrides: []
+# Derived from the repository, not the image name, so a repo that produces
+# several images installs and reuses a single deploy key.
+ib_repo_slug: "{{ ib_repo | regex_replace('^.*/', '') | regex_replace('\\.git$', '') }}"
+ib_key_path: "{{ ansible_facts.env.HOME }}/.ssh/{{ ib_repo_slug }}-deploy.key"

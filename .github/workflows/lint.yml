@@ -1,0 +1,52 @@
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ansible:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install the tools
+        run: |
+          pip install ansible-core ansible-lint yamllint
+          ansible-galaxy collection install -r collections/requirements.yml
+      # The real vault is not in the repository: lint against the example.
+      - name: Stand in for the vault
+        run: |
+          cp group_vars/all/vault.example.yml group_vars/all/vault.yml
+          echo unused > .vaultkey
+      - run: yamllint .
+      - run: ansible-playbook site.yml --syntax-check
+      - run: ansible-lint --offline
+
+  shell:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: |
+          shellcheck -S warning \
+            roles/update_run/files/* roles/monitoring/files/tserver-metrics \
+            roles/ddns/files/* files/backup/install.sh files/backup/sbin/* \
+            files/monitoring-root/install.sh files/monitoring-root/sbin/* \
+            .githooks/pre-commit
+
+  renovate:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      # An invalid renovate.json stops Renovate silently; catch it here.
+      - run: npx --yes --package renovate -- renovate-config-validator --strict renovate.json

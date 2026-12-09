@@ -1,0 +1,130 @@
+#!/bin/bash
+# Keep the Porkbun DNS records on tserver's current public addresses. Managed
+# by Ansible (role ddns); runs every minute from tserver-ddns.timer.
+#
+# The provider hands out a new IPv4 address and IPv6 prefix on every
+# reconnect. Every minute this reads both locally -- IPv4 from the Fritz!Box
+# (UPnP), IPv6 from the server's own interface -- and calls Porkbun only when
+# one changed (or every few hours as a safety net). It also asks Porkbun's
+# authoritative nameservers whether the records really show the current
+# addresses, and writes metrics for node_exporter's textfile collector:
+#
+#   tserver_public_ip_change_timestamp_seconds   when an address last changed
+#   tserver_ddns_last_run_success                 1 if the last run worked
+#   tserver_ddns_record_matches{name,type}        1 if Porkbun serves the
+#                                                 current address
+#
+# Usage: tserver-ddns CONFIG   (settings and names, see role ddns)
+set -uo pipefail
+export LC_ALL=C.UTF-8
+
+CONFIG=${1:?usage: tserver-ddns CONFIG}
+# FRITZBOX, INTERFACE, PORKBUN, CONFIG_DIR, TEXTFILE_DIR, RESYNC_SECONDS and
+# NAMES: one "domain|config file|subdomain" per DNS name, the subdomain
+# empty for the domain itself.
+# shellcheck source=/dev/null
+source "$CONFIG"
+
+STATE_DIR=$HOME/.local/state/tserver-ddns
+STATE=$STATE_DIR/state
+mkdir -p "$STATE_DIR" "$TEXTFILE_DIR"
+NOW=$(date +%s)
+
+log() { echo "$*" >&2; }
+
+# Previous run: addresses, last successful sync, last change.
+OLD_V4="" OLD_V6="" LAST_SYNC=0 LAST_CHANGE=0
+# shellcheck source=/dev/null
+[ -r "$STATE" ] && source "$STATE"
+
+public_v4() {
+	curl -sf -m 5 -H 'Content-Type: text/xml; charset="utf-8"' \
+		-H 'SOAPAction: urn:schemas-upnp-org:service:WANIPConnection:1#GetExternalIPAddress' \
+		-d '<?xml version="1.0"?><s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body><u:GetExternalIPAddress xmlns:u="urn:schemas-upnp-org:service:WANIPConnection:1"/></s:Body></s:Envelope>' \
+		"http://$FRITZBOX:49000/igdupnp/control/WANIPConn1" |
+		sed -n 's:.*<NewExternalIPAddress>\([0-9.]*\)</NewExternalIPAddress>.*:\1:p'
+}
+
+# The server's own global address (not the Fritz!Box's, not a ULA, not a
+# temporary or deprecated one): the AAAA records point at the server.
+public_v6() {
+	ip -6 -o addr show dev "$INTERFACE" scope global |
+		grep -vE ' (temporary|deprecated|tentative)' |
+		awk '{split($4, a, "/"); print a[1]}' | grep -E '^[23]' | head -n1
+}
+
+V4=$(public_v4)
+V6=$(public_v6)
+OK=1
+if ! [[ $V4 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+	log "could not read the public IPv4 address from the Fritz!Box ($FRITZBOX)"
+	OK=0
+fi
+
+CHANGED=0
+if [ "$OK" = 1 ] && { [ "$V4" != "$OLD_V4" ] || [ "$V6" != "$OLD_V6" ]; }; then
+	CHANGED=1
+	# Not on the very first run: nothing changed then, it is only new to us.
+	if [ -n "$OLD_V4" ]; then
+		LAST_CHANGE=$NOW
+		log "public address changed: $OLD_V4 ${OLD_V6:--} -> $V4 ${V6:--}"
+	fi
+fi
+
+if [ "$OK" = 1 ] && { [ "$CHANGED" = 1 ] || [ $((NOW - LAST_SYNC)) -ge "$RESYNC_SECONDS" ]; }; then
+	for entry in "${NAMES[@]}"; do
+		IFS='|' read -r domain cfg sub <<<"$entry"
+		# shellcheck disable=SC2086
+		if ! "$PORKBUN" "$domain" ${sub:+"$sub"} -c "$CONFIG_DIR/$cfg" -i $V4 $V6 >/dev/null 2>"$STATE_DIR/porkbun.err"; then
+			log "porkbun-ddns failed for ${sub:+$sub.}$domain: $(tail -n1 "$STATE_DIR/porkbun.err")"
+			OK=0
+		fi
+	done
+	[ "$OK" = 1 ] && LAST_SYNC=$NOW && log "records synced to $V4 ${V6:--}"
+fi
+
+# Remember the new addresses only once Porkbun has them, so a failed update
+# is retried the next minute instead of waiting for the safety net.
+if [ "$OK" = 1 ]; then
+	OLD_V4=$V4 OLD_V6=$V6
+fi
+printf 'OLD_V4=%q\nOLD_V6=%q\nLAST_SYNC=%q\nLAST_CHANGE=%q\n' "$OLD_V4" "$OLD_V6" "$LAST_SYNC" "$LAST_CHANGE" >"$STATE.tmp" &&
+	mv "$STATE.tmp" "$STATE"
+
+# What Porkbun's own nameservers answer right now (no resolver cache).
+matches() {
+	local entry domain cfg sub name ns type want got
+	for entry in "${NAMES[@]}"; do
+		IFS='|' read -r domain cfg sub <<<"$entry"
+		ns=$(dig +short +time=3 +tries=1 NS "$domain" | head -n1)
+		[ -n "$ns" ] || continue
+		name=${sub:+$sub.}$domain
+		for type in A AAAA; do
+			want=$V4
+			[ "$type" = AAAA ] && want=$V6
+			[ -n "$want" ] || continue
+			got=$(dig +short +time=3 +tries=1 "$type" "$name" "@$ns" | head -n1)
+			[ "$got" = "$want" ] && got=1 || got=0
+			echo "tserver_ddns_record_matches{name=\"$name\",type=\"$type\"} $got"
+		done
+	done
+}
+
+{
+	echo "# HELP tserver_public_ip_change_timestamp_seconds When the public IPv4 address or IPv6 prefix last changed (0: not seen yet)."
+	echo "# TYPE tserver_public_ip_change_timestamp_seconds gauge"
+	echo "tserver_public_ip_change_timestamp_seconds $LAST_CHANGE"
+	echo "# HELP tserver_ddns_last_run_timestamp_seconds When tserver-ddns last ran."
+	echo "# TYPE tserver_ddns_last_run_timestamp_seconds gauge"
+	echo "tserver_ddns_last_run_timestamp_seconds $NOW"
+	echo "# HELP tserver_ddns_last_run_success 1 if the last run read the addresses and updated Porkbun where needed."
+	echo "# TYPE tserver_ddns_last_run_success gauge"
+	echo "tserver_ddns_last_run_success $OK"
+	if [ "$OK" = 1 ]; then
+		echo "# HELP tserver_ddns_record_matches 1 if Porkbun's nameserver serves the current address for this record."
+		echo "# TYPE tserver_ddns_record_matches gauge"
+		matches
+	fi
+} >"$TEXTFILE_DIR/tserver-ddns.prom.tmp" && mv "$TEXTFILE_DIR/tserver-ddns.prom.tmp" "$TEXTFILE_DIR/tserver-ddns.prom"
+
+[ "$OK" = 1 ]

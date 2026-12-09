@@ -1,0 +1,143 @@
+#!/bin/bash
+# Metrics no exporter knows, for node_exporter's textfile collector. Managed
+# by Ansible (role monitoring); runs every minute from tserver-metrics.timer.
+#
+#   - state, expected state and restart count of every Quadlet unit, and any
+#     other failed user unit
+#   - the restic backup's last run (from the root timer's status file)
+#   - the weekly update run: last run, versions on hold
+#
+# One thing it does besides: it resets the restart counter of a Quadlet unit
+# that has been running for RESET_AFTER (see reset_backoff).
+#
+# Usage: tserver-metrics DIR   (writes DIR/tserver.prom; prints it with -,
+#                               and then changes nothing)
+set -uo pipefail
+export LC_ALL=C.UTF-8
+export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
+
+DIR=${1:?usage: tserver-metrics DIR}
+QUADLET_DIR=$HOME/.config/containers/systemd
+BACKUP_STATUS=/var/lib/tserver-backup/last-run
+UPDATE_STATE=$HOME/.local/state/tserver-update
+# A unit up this long without a crash has recovered; see reset_backoff.
+RESET_AFTER=3600
+PRINT_ONLY=0
+
+out() { printf '%s\n' "$@"; }
+
+
+# systemd's restart delay grows with the unit's restart counter (from 1 s to
+# a 12 h cap, rootless_container defaults), and systemd never lowers that
+# counter by itself: crashes from weeks ago would still lengthen today's
+# wait. Each unit has its own counter; this clears a unit's counter once it
+# has run for RESET_AFTER, so every outage starts again at 1 s. reset-failed
+# on a running unit touches nothing but the counters.
+reset_backoff() { # unit state restarts active-since(@unix or empty)
+	[ "$PRINT_ONLY" = 1 ] && return 0
+	[ "$2" = active ] && [ "${3:-0}" -gt 0 ] && [ -n "${4#@}" ] || return 0
+	[ $(($(date +%s) - ${4#@})) -ge "$RESET_AFTER" ] || return 0
+	systemctl --user reset-failed "$1" &&
+		echo "reset the restart counter of $1 (was $3; up since $(date -u -d "$4" +%FT%TZ))" >&2
+}
+
+# Each metric's lines must stay together, so they are gathered per metric
+# and printed one metric after the other. One systemctl call for all units:
+# it runs every minute, and a call per unit and property cost ~1 s of CPU.
+units() {
+	local q u id state restarts
+	local -a names=() active=() exp=() failed=() rest=()
+	local -A seen=() install=()
+	for q in "$QUADLET_DIR"/*.container; do
+		[ -e "$q" ] || continue
+		u=${q##*/}
+		names+=("${u%.container}.service")
+	done
+	[ ${#names[@]} -gt 0 ] || return 0
+	while read -r q; do
+		u=${q##*/}
+		install[${u%.container}.service]=1
+	done < <(grep -l '^\[Install\]' "$QUADLET_DIR"/*.container)
+	# One block per unit: Id=, ActiveState=, NRestarts=, ActiveEnterTimestamp=
+	# (as @unix), then a blank line.
+	while read -r id state restarts since; do
+		reset_backoff "$id" "$state" "$restarts" "$since"
+		seen[$id]=1
+		active+=("tserver_user_unit_active{unit=\"$id\"} $([ "$state" = active ] && echo 1 || echo 0)")
+		exp+=("tserver_user_unit_expected{unit=\"$id\"} ${install[$id]:-0}")
+		failed+=("tserver_user_unit_failed{unit=\"$id\"} $([ "$state" = failed ] && echo 1 || echo 0)")
+		rest+=("tserver_user_unit_restarts_total{unit=\"$id\"} ${restarts:-0}")
+	done < <(systemctl --user show --timestamp=unix -p Id,ActiveState,NRestarts,ActiveEnterTimestamp 		"${names[@]}" 2>/dev/null |
+		awk -F= '/^Id=/{i=$2} /^ActiveState=/{s=$2} /^NRestarts=/{r=$2} /^ActiveEnterTimestamp=/{t=$2}
+			/^$/{if (i != "") print i, s, r, t; i=s=r=t=""} END{if (i != "") print i, s, r, t}')
+	# Any other user unit that failed (the update run, the watchdog, ...).
+	while read -r u; do
+		[ -n "$u" ] && [ -z "${seen[$u]:-}" ] && failed+=("tserver_user_unit_failed{unit=\"$u\"} 1")
+	done < <(systemctl --user list-units --failed --plain --no-legend 2>/dev/null | awk '{print $1}')
+	out "# HELP tserver_user_unit_active 1 if the user unit is active." \
+		"# TYPE tserver_user_unit_active gauge" "${active[@]}" \
+		"# HELP tserver_user_unit_expected 1 if the Quadlet unit should run (it has an [Install] section)." \
+		"# TYPE tserver_user_unit_expected gauge" "${exp[@]}" \
+		"# HELP tserver_user_unit_failed 1 if the user unit is in the failed state." \
+		"# TYPE tserver_user_unit_failed gauge" "${failed[@]}" \
+		"# HELP tserver_user_unit_restarts_total Automatic restarts by systemd (NRestarts)." \
+		"# TYPE tserver_user_unit_restarts_total counter" "${rest[@]}"
+}
+
+backup() {
+	local t result ts last_ok_file=$DIR/backup-last-success
+	[ -r "$BACKUP_STATUS" ] || return 0
+	t=$(sed -n 's/^time=//p' "$BACKUP_STATUS")
+	result=$(sed -n 's/^result=//p' "$BACKUP_STATUS")
+	ts=$(date -d "$t" +%s 2>/dev/null) || return 0
+	# The status file only knows the last run; remember the last good one.
+	[ "$result" = ok ] && echo "$ts" >"$last_ok_file"
+	out "# HELP tserver_backup_last_run_timestamp_seconds When the last restic backup finished." \
+		"# TYPE tserver_backup_last_run_timestamp_seconds gauge" \
+		"tserver_backup_last_run_timestamp_seconds $ts" \
+		"# HELP tserver_backup_last_run_ok 1 if the last backup ended ok (not degraded or failed)." \
+		"# TYPE tserver_backup_last_run_ok gauge" \
+		"tserver_backup_last_run_ok $([ "$result" = ok ] && echo 1 || echo 0)" \
+		"# HELP tserver_backup_last_run_info Result of the last backup run." \
+		"# TYPE tserver_backup_last_run_info gauge" \
+		"tserver_backup_last_run_info{result=\"$result\"} 1"
+	[ -s "$last_ok_file" ] && out \
+		"# HELP tserver_backup_last_success_timestamp_seconds When the last backup that ended ok finished." \
+		"# TYPE tserver_backup_last_success_timestamp_seconds gauge" \
+		"tserver_backup_last_success_timestamp_seconds $(cat "$last_ok_file")"
+}
+
+update_run() {
+	local f last
+	[ -d "$UPDATE_STATE" ] || return 0
+	# shellcheck disable=SC2012
+	last=$(ls -1t "$UPDATE_STATE"/logs/tserver-update-*.log 2>/dev/null | head -n1)
+	[ -n "$last" ] && out "# HELP tserver_update_last_run_timestamp_seconds When the update run last wrote its log." \
+		"# TYPE tserver_update_last_run_timestamp_seconds gauge" \
+		"tserver_update_last_run_timestamp_seconds $(stat -c %Y "$last")"
+	out "# HELP tserver_update_hold A version the update run rolled back and holds." \
+		"# TYPE tserver_update_hold gauge"
+	for f in "$UPDATE_STATE"/holds/*; do
+		[ -f "$f" ] && out "tserver_update_hold{service=\"$(basename "$f")\",version=\"$(head -c 64 "$f" | tr -dc 'A-Za-z0-9._-')\"} 1"
+	done
+}
+
+collect() {
+	units
+	backup
+	update_run
+	out "# HELP tserver_metrics_last_run_timestamp_seconds When tserver-metrics last ran." \
+		"# TYPE tserver_metrics_last_run_timestamp_seconds gauge" \
+		"tserver_metrics_last_run_timestamp_seconds $(date +%s)"
+}
+
+if [ "$DIR" = - ]; then
+	PRINT_ONLY=1
+	DIR=$(mktemp -d)
+	collect
+	rm -rf "$DIR"
+	exit 0
+fi
+mkdir -p "$DIR"
+# Written aside and renamed, so node_exporter never reads half a file.
+collect >"$DIR/.tserver.prom.tmp" && mv -f "$DIR/.tserver.prom.tmp" "$DIR/tserver.prom"

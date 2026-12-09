@@ -1,0 +1,43 @@
+# Managed by Ansible (files/monitoring/alertmanager.yml.j2). Holds the
+# Telegram bot token: installed 0600, never logged.
+#
+# Same bot and chat as the update run and the watchdog. critical alerts
+# arrive with sound, warnings silently; each says when it is resolved.
+route:
+  receiver: telegram-loud
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 24h
+  routes:
+    # The always-firing heartbeat: tserver-watchdog reads it from the API,
+    # nobody needs a message about it.
+    - matchers: ['alertname="Watchdog"']
+      receiver: blackhole
+    - matchers: ['severity="warning"']
+      receiver: telegram-quiet
+
+inhibit_rules:
+  # A critical alert silences the warning of the same name for the same
+  # thing (DiskAlmostFull at 95 % over the one at 90 %).
+  - source_matchers: ['severity="critical"']
+    target_matchers: ['severity="warning"']
+    equal: [alertname, mountpoint]
+
+receivers:
+  - name: blackhole
+{% for r in [{'name': 'telegram-loud', 'quiet': false}, {'name': 'telegram-quiet', 'quiet': true}] %}
+  - name: {{ r.name }}
+    telegram_configs:
+      - bot_token: "{{ vault_tserver_telegram_token }}"
+        chat_id: {{ vault_tserver_telegram_chat_id }}
+        parse_mode: HTML
+        disable_notifications: {{ r.quiet | lower }}
+        send_resolved: true
+        message: |-
+{% raw %}
+          {{ if eq .Status "firing" }}{{ if eq .CommonLabels.severity "critical" }}🔴{{ else }}🟡{{ end }}{{ else }}✅{{ end }} <b>{% endraw %}{{ inventory_hostname }}{% raw %}: {{ .CommonLabels.alertname }}{{ if eq .Status "resolved" }} resolved{{ end }}</b>
+          {{ range .Alerts }}• {{ .Annotations.summary | html }}{{ if eq .Status "resolved" }} <i>(resolved)</i>{{ end }}
+          {{ end }}
+{% endraw %}
+{% endfor %}

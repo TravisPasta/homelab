@@ -1,0 +1,98 @@
+#!/bin/bash
+# Prove the newest backup can actually be restored. Takes no arguments.
+#
+# Restores, into a throwaway folder under /var/tmp, the newest snapshot's
+# database copies plus three random Immich originals and Vaultwarden's key,
+# then checks them: every SQLite copy passes integrity_check, every Postgres
+# dump is complete, every restored file is byte-identical to the live one
+# (when the live one has not changed since). Nothing live is touched, and the
+# folder is deleted afterwards.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C
+
+if [ $# -ne 0 ]; then
+	echo "usage: tserver-backup-restore-test (no arguments)"
+	exit 2
+fi
+[ "$(id -u)" -eq 0 ] || {
+	echo "must run as root"
+	exit 1
+}
+source /etc/tserver-backup/backup.conf
+export RESTIC_REPOSITORY=$REPO RESTIC_PASSWORD_FILE=$PASSWORD_FILE RESTIC_CACHE_DIR=$CACHE_DIR
+
+target=$(mktemp -d /var/tmp/tserver-restore-test.XXXXXX)
+trap 'rm -rf "$target"' EXIT
+pass=0
+failn=0
+ok() {
+	echo "  ok    $*"
+	pass=$((pass + 1))
+}
+bad() {
+	echo "  FAIL  $*"
+	failn=$((failn + 1))
+}
+
+snap=$(restic snapshots --no-lock --json --latest 1 --tag scheduled | jq -r '.[-1].short_id // empty')
+[ -n "$snap" ] || {
+	echo "no snapshot to test"
+	exit 1
+}
+echo "testing snapshot $snap"
+
+# Photos only: a random pick could otherwise land on a 20 GB video.
+# --recursive: without it restic only lists the folder entry itself.
+mapfile -t photos < <(restic ls --no-lock --recursive "$snap" "$IMMICH_LIBRARY_HOST/library" |
+	grep -iE '\.(jpe?g|heic|png|dng|arw)$' | shuf -n 3)
+includes=(--include "$DUMP_DIR" --include /home/homelab/vaultwarden-data/rsa_key.pem)
+for p in "${photos[@]}"; do
+	includes+=(--include "$p")
+done
+restic restore --no-lock --quiet "$snap" --target "$target" "${includes[@]}"
+
+echo "database copies:"
+# dotglob: hidden copies are checked too, never silently skipped.
+shopt -s dotglob
+for f in "$target$DUMP_DIR"/*; do
+	[ -f "$f" ] || continue
+	case "$f" in
+	*.sql.gz)
+		# Newer pg_dump writes a "\unrestrict <key>" line after the marker.
+		# grep without -q reads all its input: an early exit would break the pipe
+		# and, with pipefail, report an intact dump as incomplete.
+		if gzip -t "$f" && zcat "$f" | tail -n 12 | grep -E 'database (cluster )?dump complete' >/dev/null; then
+			ok "$(basename "$f") is complete"
+		else
+			bad "$(basename "$f") is incomplete"
+		fi
+		;;
+	*.list | *.txt) ok "$(basename "$f") present" ;;
+	*)
+		if [ "$(sqlite3 "$f" 'PRAGMA integrity_check;')" = ok ]; then
+			ok "$(basename "$f") passes integrity_check"
+		else
+			bad "$(basename "$f") fails integrity_check"
+		fi
+		;;
+	esac
+done
+
+echo "files compared with the live copy:"
+for p in /home/homelab/vaultwarden-data/rsa_key.pem "${photos[@]}"; do
+	if [ ! -f "$target$p" ]; then
+		bad "not restored: $p"
+	elif [ ! -f "$p" ]; then
+		ok "restored (live copy gone since): $p"
+	elif cmp -s "$target$p" "$p"; then
+		ok "identical: $p ($(du -h "$p" | cut -f1))"
+	elif [ "$(stat -c %Y "$p")" -gt "$(date -d "$(restic snapshots --no-lock --json "$snap" | jq -r '.[0].time')" +%s)" ]; then
+		ok "restored (live copy changed since the backup): $p"
+	else
+		bad "differs from the live copy: $p"
+	fi
+done
+
+echo "result: $pass ok, $failn failed"
+[ "$failn" -eq 0 ]

@@ -1,0 +1,12 @@
+# Managed by Ansible (files/monitoring/blackbox.yml.j2).
+modules:
+  # A public vhost is up when it answers over valid HTTPS with one of these
+  # codes. Redirects are not followed: Jellyfin's / redirects to /web/.
+  https_up:
+    prober: http
+    timeout: 10s
+    http:
+      preferred_ip_protocol: ip4
+      no_follow_redirects: true
+      fail_if_not_ssl: true
+      valid_status_codes: {{ monitoring_probe_ok_codes | to_json }}

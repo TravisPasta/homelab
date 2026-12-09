@@ -1,0 +1,126 @@
+---
+# ============================================================================
+#  RELEASE FILE -- this is the file you edit to update a service.
+#
+#  Bump a value, then:  ansible-playbook site.yml -l tserver
+#  Only that container is recreated.
+#
+#  Every service is PINNED on purpose: a surprise major-version jump can
+#  migrate or corrupt data irreversibly. Renovate proposes the bumps (see
+#  renovate.json), the weekly update run deploys them (role update_run).
+# ============================================================================
+
+# --- My website -------------------------------------------------------------
+# Any git ref of TravisPasta/self_website: a release tag, a branch or a SHA.
+# Change this line, rerun site.yml, and that version is built and deployed.
+# Rolling back is setting it to the previous value -- old image tags are kept.
+self_website_version: "v1.2"
+
+# --- copyparty (file server over the external drives) -----------------------
+# Pinned, because copyparty ships security fixes often and
+# a pin is the only way to know which ones are live: check the control panel's
+# advisory banner (vc-url) and https://github.com/9001/copyparty/security on
+# every maintenance round, and bump. Nearly stateless -- its index and
+# thumbnails in the copyparty-hist volume are rebuilt from the drives if lost.
+# renovate: datasource=docker depName=docker.io/copyparty/ac
+copyparty_version: "1.20.29"
+
+# --- Renovate (daily version check, runs on tserver) -------------------------
+# Reads the versions marked `# renovate:` in this file and opens PRs; which of
+# them it may merge by itself is in renovate.json. It keeps this pin current
+# itself (patch and minor merge alone). Releases come several times a day, so
+# any recent one is fine.
+# renovate: datasource=docker depName=docker.io/renovate/renovate
+renovate_version: "45.24.1"
+
+# --- Jellyfin ---------------------------------------------------------------
+# Not stateless: its library database migrates one way on a major upgrade
+# (12.0 needed a full library scan and has no downgrade), so it is pinned and
+# Renovate's PR for a new major waits for review.
+# renovate: datasource=docker depName=docker.io/jellyfin/jellyfin
+jellyfin_version: "12.4"
+
+# --- Immich: deployed by Ansible since 2026-10-27 -----------------------------
+# Upgraded v3.0.3 -> v3.3.5 by hand on 2026-10-23 (fixes the eMudhra CA
+# compromise; 15 migrations, counts unchanged), then moved into Ansible
+# unchanged. Server and machine learning share this pin. Immich ships breaking
+# changes even in minor releases, so EVERY update waits for review (Renovate
+# never merges it); once merged, the weekly run deploys it with a snapshot of
+# the database and an automatic rollback.
+# renovate: datasource=docker depName=ghcr.io/immich-app/immich-server
+immich_version: "v3.4.2"
+immich_db_image: "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23"
+immich_redis_image: "docker.io/valkey/valkey:9@sha256:fb8d272e529ea567b9bf1302245796f21a2672b8368ca3fcb938ac334e613c8f"
+
+# --- Home Assistant: deployed by Ansible (rootless) since 2026-11-01 ----------
+# Upgraded 2025.3.0 -> 2026.10.4 by hand on 2026-11-01 (light kelvin/color_temp
+# options, telegram_bot and http YAML migrated), then moved into Ansible
+# unchanged. Every monthly release waits for review -- each one has a
+# "backward-incompatible changes" section to read; bugfix releases
+# (2026.10.x) merge by themselves. The weekly run snapshots the config dir,
+# history database included (its migrations are one-way).
+# renovate: datasource=docker depName=ghcr.io/home-assistant/home-assistant
+homeassistant_version: "2026.12.1"
+
+# --- Vaultwarden: deployed by Ansible since 2026-10-27 ------------------------
+# Upgraded 1.35.2 -> 1.37.4 by hand on 2026-10-23 for its security fixes, then
+# moved into Ansible unchanged. Patch releases deploy themselves (Renovate +
+# the weekly run, with a snapshot of its data dir); minor ones wait for review,
+# since they can migrate the SQLite database.
+# renovate: datasource=docker depName=docker.io/vaultwarden/server
+vaultwarden_version: "1.37.5"
+
+# Matrix (Synapse) is deliberately absent: removed on 2026-10-23. Its data dir
+# was moved to ~/old/matrix-retired-2026-10-23 rather than deleted.
+
+# TeamSpeak is deliberately absent: removed on 2026-10-24 (container, units,
+# update timer and images). Out of Ansible's scope, so never listed here.
+
+# --- HedgeDoc: deployed by Ansible since 2026-10-27 ---------------------------
+# Was :latest from a script; recreated on 2026-10-24 onto 1.12.0 with Node
+# 24.22.1, then moved into Ansible unchanged and pinned. Anonymous notes stay
+# enabled on purpose. Patch releases deploy themselves (Renovate + the weekly
+# run, with a snapshot of the database volume); minor ones wait for review,
+# since they can migrate the database.
+# renovate: datasource=docker depName=quay.io/hedgedoc/hedgedoc
+hedgedoc_version: "1.12.3"
+hedgedoc_db_image: "docker.io/library/postgres:16-alpine"
+
+# --- CouchDB (Obsidian sync): deployed by Ansible since 2026-11-30 ------------
+# The sync server of Obsidian's Self-hosted LiveSync plugin. Patch releases
+# deploy themselves (Renovate + the weekly run, with a snapshot of the data
+# volume); minor ones wait for review.
+# renovate: datasource=docker depName=docker.io/library/couchdb
+couchdb_version: "3.5.3"
+
+# --- Monitoring: deployed by Ansible since 2026-10-27 -------------------------
+# Newest releases on the day it was built (Grafana 13.2.5 is a same-day
+# release on every branch). The podman exporter stays on 1.x: 2.0 is built
+# for Podman 6, the server has 4.9.
+#
+# Exporters and Alloy keep no data worth keeping: patch and minor releases
+# deploy themselves. Prometheus, Alertmanager and Loki: patch releases deploy
+# themselves, minor ones wait for review (they change storage and flags).
+# Grafana: patch releases deploy themselves with a snapshot of its database
+# volume; minor ones wait for review (they migrate that database).
+# renovate: datasource=docker depName=docker.io/prom/prometheus
+prometheus_version: "v3.16.0"
+# renovate: datasource=docker depName=docker.io/prom/alertmanager
+alertmanager_version: "v0.35.1"
+# renovate: datasource=docker depName=docker.io/grafana/grafana
+grafana_version: "13.3.2"
+# renovate: datasource=docker depName=docker.io/grafana/loki
+loki_version: "3.7.11"
+# renovate: datasource=docker depName=docker.io/grafana/alloy
+alloy_version: "v1.22.0"
+# renovate: datasource=docker depName=docker.io/prom/node-exporter
+node_exporter_version: "v1.13.1"
+# renovate: datasource=docker depName=docker.io/prom/blackbox-exporter
+blackbox_exporter_version: "v0.29.1"
+# renovate: datasource=docker depName=quay.io/navidys/prometheus-podman-exporter
+podman_exporter_version: "v1.21.2"
+
+# --- Updates ------------------------------------------------------------------
+# Nothing here auto-updates by registry any more. Renovate bumps the pins
+# marked `# renovate:` and the weekly update run (role update_run) deploys them
+# with a snapshot, a health check and an automatic rollback.

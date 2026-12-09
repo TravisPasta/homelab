@@ -1,0 +1,51 @@
+// Managed by Ansible (files/monitoring/config.alloy.j2). Grafana Alloy:
+// ships the journal to Loki. /var/log/journal holds both the system journal
+// and the user journals -- every rootless container logs into homelab's.
+// Readable through the adm group (keep-groups in the container).
+
+loki.relabel "journal" {
+  forward_to = []
+
+  rule {
+    source_labels = ["__journal__systemd_unit"]
+    target_label  = "unit"
+  }
+  rule {
+    source_labels = ["__journal__systemd_user_unit"]
+    target_label  = "user_unit"
+  }
+  // Set by podman's journald log driver.
+  rule {
+    source_labels = ["__journal_container_name"]
+    target_label  = "container"
+  }
+  rule {
+    source_labels = ["__journal_syslog_identifier"]
+    target_label  = "identifier"
+  }
+  rule {
+    source_labels = ["__journal_priority_keyword"]
+    target_label  = "level"
+  }
+  rule {
+    source_labels = ["__journal__transport"]
+    target_label  = "transport"
+  }
+}
+
+loki.source.journal "journal" {
+  path          = "/var/log/journal"
+  max_age       = "24h"
+  relabel_rules = loki.relabel.journal.rules
+  forward_to    = [loki.write.local.receiver]
+  labels        = {
+    job  = "journal",
+    host = "{{ inventory_hostname }}",
+  }
+}
+
+loki.write "local" {
+  endpoint {
+    url = "http://127.0.0.1:{{ monitoring_loki_port }}/loki/api/v1/push"
+  }
+}

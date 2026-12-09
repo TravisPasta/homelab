@@ -1,0 +1,55 @@
+# Managed by Ansible (homelab, site.yml). Manual edits are overwritten.
+# Option reference: https://github.com/9001/copyparty#the-config-file
+
+[global]
+  # LAN and WireGuard only -- no reverse proxy, no public vhost. Refuse every
+  # other client outright; this backs up the router and ufw, not replaces them.
+  ipa: {{ copyparty_allowed_cidrs | join(', ') }}
+
+  # Clients connect directly, so the TCP peer IS the client: ignore any
+  # X-Forwarded-For a LAN client might send to dodge a ban. The container's
+  # slirp4netns port handler (site.yml) is what keeps that peer IP real.
+  rproxy: 0
+
+  # Log in with username + password, not a bare password.
+  usernames
+
+  # Index filenames and sizes (search, upload dedup, resumable uploads), but
+  # do NOT hash file contents: hashing ~1.5 TB of video on the NTFS USB drives
+  # would keep both disks busy for many hours and fight Jellyfin for I/O.
+  e2dsa
+  no-hash: .
+
+  # The index, thumbnails and upload state go to a named volume on the SSD,
+  # not into a .hist folder on each NTFS drive.
+  hist: /hist
+
+  # The main drive is ~92% full; refuse uploads that would leave < 20 GiB.
+  df: 20
+
+  no-robots, force-js
+
+  # Show a banner in the control panel when the pinned version has a known
+  # security advisory. Warn only (no vc-exit) -- a stale pin should nag, not
+  # take the file server down.
+  vc-url: https://api.copyparty.eu/advisories
+
+# The account itself is in accounts.conf (0600), next to this file.
+
+# The two external drives.
+[/media]
+  /w/media
+  accs:
+    rwmda: {{ copyparty_user }}
+
+[/backup]
+  /w/backup
+  accs:
+    rwmda: {{ copyparty_user }}
+
+# Immich's live library and compose files. A delete or move through the web
+# UI here would break Immich, so this subtree is shadowed by a volume that
+# grants nobody anything.
+[/media/immich]
+  /w/media/immich
+  accs:

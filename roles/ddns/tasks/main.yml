@@ -1,0 +1,103 @@
+---
+# Dynamic DNS: tserver-ddns every minute from a user timer, replacing the
+# porkbun-ddns cron jobs that ran every 30 minutes. The provider changes the
+# public address on every reconnect (nightly, around 04:15), and the cron's
+# 30-minute gap left every public name on the old address for ~15 minutes.
+
+- name: Check that porkbun-ddns is installed
+  ansible.builtin.stat:
+    path: "{{ ddns_porkbun_bin }}"
+  register: ddns_bin
+
+- name: Check that the Porkbun config files exist
+  ansible.builtin.stat:
+    path: "{{ ddns_config_dir }}/{{ item }}"
+  loop: "{{ ddns_domains | map(attribute='config') | unique }}"
+  register: ddns_configs
+
+- name: Fail when porkbun-ddns or a config file is missing
+  ansible.builtin.assert:
+    that:
+      - ddns_bin.stat.exists
+      - ddns_configs.results | rejectattr('stat.exists') | list | length == 0
+    fail_msg: >-
+      Needs {{ ddns_porkbun_bin }} (pip install --user porkbun-ddns) and the
+      Porkbun config files in {{ ddns_config_dir }}.
+    quiet: true
+
+# They hold the Porkbun API keys.
+- name: Make the Porkbun config files private
+  ansible.builtin.file:
+    path: "{{ ddns_config_dir }}/{{ item }}"
+    mode: "0600"
+  loop: "{{ ddns_domains | map(attribute='config') | unique }}"
+
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ ansible_facts.env.HOME }}/.local/bin"
+    - "{{ ansible_facts.env.HOME }}/.config/tserver-ddns"
+    - "{{ ansible_facts.env.HOME }}/.config/systemd/user"
+    - "{{ ddns_textfile_dir }}"
+
+- name: Install tserver-ddns
+  ansible.builtin.copy:
+    src: tserver-ddns
+    dest: "{{ ansible_facts.env.HOME }}/.local/bin/tserver-ddns"
+    mode: "0755"
+
+- name: Install its configuration
+  ansible.builtin.template:
+    src: ddns.conf.j2
+    dest: "{{ ansible_facts.env.HOME }}/.config/tserver-ddns/ddns.conf"
+    mode: "0644"
+
+- name: Install the tserver-ddns units
+  ansible.builtin.copy:
+    dest: "{{ ansible_facts.env.HOME }}/.config/systemd/user/{{ item.name }}"
+    mode: "0644"
+    content: "{{ item.content }}"
+  loop:
+    - name: tserver-ddns.service
+      content: |
+        # Managed by Ansible (role ddns).
+        [Unit]
+        Description=Keep the Porkbun DNS records on the current public addresses
+
+        [Service]
+        Type=oneshot
+        ExecStart=%h/.local/bin/tserver-ddns %h/.config/tserver-ddns/ddns.conf
+        # Three Porkbun calls after a change, each with a 30 s timeout.
+        TimeoutStartSec=3min
+    - name: tserver-ddns.timer
+      content: |
+        # Managed by Ansible (role ddns).
+        [Unit]
+        Description=tserver-ddns every minute
+
+        [Timer]
+        OnBootSec=30s
+        OnUnitActiveSec=1min
+        AccuracySec=5s
+
+        [Install]
+        WantedBy=timers.target
+  loop_control:
+    label: "{{ item.name }}"
+  register: ddns_units
+
+# In --check the unit files were not really written on a first converge, so
+# systemd cannot know them yet; tolerated there, as rootless_container does.
+- name: Enable the tserver-ddns timer
+  ansible.builtin.systemd_service:
+    name: tserver-ddns.timer
+    scope: user
+    daemon_reload: "{{ ddns_units.changed }}"
+    enabled: true
+    state: started
+  register: ddns_timer
+  ignore_errors: true
+  failed_when: not ansible_check_mode and ddns_timer.failed

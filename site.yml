@@ -1,0 +1,681 @@
+---
+# ============================================================================
+#  The service catalogue. Idempotent: the same run maintains the server and
+#  rebuilds it from a blank disk.
+#
+#    ansible-playbook site.yml -l tserver
+#    ansible-playbook site.yml -l tserver --tags immich      # one service
+#
+#  Runs unprivileged as the service user: every service here is a rootless
+#  Podman container, defined as a Quadlet unit by role rootless_container.
+#  Versions live in group_vars/all/versions.yml, host specifics (paths, ports,
+#  domains) in inventory/host_vars/, secrets in group_vars/all/vault.yml
+#  (see vault.example.yml).
+# ============================================================================
+
+- name: Converge home server services
+  hosts: homeservers
+  # No vars_files: group_vars/all/vault.yml loads by itself, next to this
+  # playbook. Naming it here would make it mandatory, and the server's own
+  # checkout (role update_run) deliberately has no vault.
+
+  roles:
+    # --- My website --------------------------------------------------------
+    # Build the exact release, then run it. image_build must come first: it
+    # produces the tag that the Quadlet unit below references.
+    - role: image_build
+      vars:
+        ib_name: self-website
+        ib_repo: "git@github.com:TravisPasta/self_website.git"
+        ib_version: "{{ self_website_version }}"
+        ib_dest: "{{ ansible_facts.env.HOME }}/websites/self_website"
+        ib_deploy_key: "{{ vault_self_website_deploy_key }}"
+      tags: [website, self-website]
+
+    - role: rootless_container
+      vars:
+        rc_name: self-website
+        rc_image: "localhost/self-website:{{ self_website_version }}"
+        rc_ports:
+          - "{{ self_website_port }}:80"
+        # Locally built from a pinned ref, so there is no registry tag for
+        # podman auto-update to follow. Releases go through the variable.
+        rc_autoupdate: false
+        rc_restart_policy: always
+      tags: [website, self-website]
+
+
+    # --- Jellyfin ----------------------------------------------------------
+    # Config and cache live in NAMED PODMAN VOLUMES, not bind mounts. They are
+    # referenced by name and simply reattached -- nothing here removes them.
+    # User/UserNS reproduce how the volume data was created (roots owned by
+    # 100000, contents by uid 1000); changing them breaks Jellyfin's access to
+    # its own library database.
+    - role: rootless_container
+      vars:
+        rc_name: jellyfin
+        rc_image: "docker.io/jellyfin/jellyfin:{{ jellyfin_version }}"
+        rc_ports: ["{{ jellyfin_port }}:8096"]
+        rc_user: "{{ jellyfin_user }}"
+        rc_userns: "{{ jellyfin_userns }}"
+        # Jellyfin has no stored ServerName, so it reports its hostname -- which
+        # podman otherwise sets to the container's short ID, changing on every
+        # recreate. Pin it so the name clients see stays put.
+        rc_podman_args:
+          - "HostName=jellyfin"
+        rc_restart_policy: always
+        rc_volumes:
+          - ["jellyfinConfig", "/config:Z"]
+          - ["jellyfinCache", "/cache:Z"]
+          # Read-write on purpose: the libraries have SaveLocalMetadata
+          # enabled, so Jellyfin writes .nfo files and artwork next to the
+          # media. Mounting this read-only made every metadata save fail.
+          - ["{{ jellyfin_media }}", "/media"]
+      tags: [media, jellyfin]
+
+    # --- Home Assistant ---------------------------------------------------------
+    # Root podman with --privileged and all of /dev until 2026-11-01. Rootless
+    # now, with no userns flags: container root, as which HA runs, is homelab,
+    # who owns the config dir. It needs only the Zigbee stick (a udev rule
+    # makes it homelab's) and host networking; no D-Bus, no Bluetooth.
+    - role: rootless_container
+      vars:
+        rc_name: homeassistant
+        rc_image: "ghcr.io/home-assistant/home-assistant:{{ homeassistant_version }}"
+        rc_networks: ["host"]
+        rc_restart_policy: always
+        rc_environment:
+          TZ: "{{ homeassistant_tz }}"
+        # The same path inside, so ZHA's stored device path keeps working.
+        # Up to 2 min to close the databases cleanly (StopTimeout=: Podman
+        # 4.9's Quadlet does not know that key yet).
+        rc_podman_args: >-
+          {{ (['AddDevice=' ~ homeassistant_zigbee_device ~ ':' ~ homeassistant_zigbee_device]
+              if homeassistant_zigbee_device else [])
+             + ['PodmanArgs=--stop-timeout=120'] }}
+        rc_systemd_args:
+          - "TimeoutStopSec=150"
+          # Pulling the ~2.5 GB image counts towards the start timeout.
+          - "TimeoutStartSec=30min"
+        rc_volumes:
+          - ["{{ homeassistant_config }}", "/config"]
+          - ["/etc/localtime", "/etc/localtime:ro"]
+      tags: [homeassistant]
+
+    # --- copyparty ----------------------------------------------------------
+    # File server over the two external drives (it replaced a Nextcloud that
+    # was used for nothing else). Root inside the rootless container is homelab on
+    # the host, which is what lets it write to the ntfs-3g mounts. Index and
+    # thumbnails live in the copyparty-hist volume on the SSD (see the conf).
+    # LAN and WireGuard only, by decision: it exposes both drives in full, so
+    # it gets no Caddy vhost and no DNS record (see host_vars, copyparty_*).
+    - role: rootless_container
+      vars:
+        rc_name: copyparty
+        rc_image: "docker.io/copyparty/ac:{{ copyparty_version }}"
+        rc_ports: ["{{ copyparty_port }}:3923"]
+        # Podman's default port handler (rootlessport) makes every client look
+        # like 10.0.2.100. Without a proxy in front, that would turn one bad
+        # password spree into a ban for everyone and make the ipa allowlist
+        # meaningless; the slirp4netns handler passes the real client IP in.
+        rc_networks: ["slirp4netns:port_handler=slirp4netns"]
+        rc_restart_policy: always
+        rc_environment:
+          # Without it log lines arrive in the journal late and in bursts.
+          PYTHONUNBUFFERED: "1"
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/overrides/copyparty.conf.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/copyparty.conf"
+        # The login. copyparty cannot read a password from the environment.
+        rc_secret_config_files:
+          - src: "{{ playbook_dir }}/files/overrides/copyparty-accounts.conf.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/copyparty-accounts.conf"
+        rc_volumes:
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/copyparty.conf", "/cfg/copyparty.conf:ro"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/copyparty-accounts.conf", "/cfg/accounts.conf:ro"]
+          - ["copyparty-hist", "/hist:Z"]
+          - ["{{ media_root }}", "/w/media"]
+          - ["{{ media_root_secondary }}", "/w/backup"]
+        # A thumbnailer may still be running at shutdown; copyparty allows it
+        # 10 s to finish, so give it a little more than that. PodmanArgs, not
+        # StopTimeout=: Podman 4.9's Quadlet does not know that key yet.
+        rc_podman_args:
+          - "PodmanArgs=--stop-timeout=15"
+      tags: [copyparty]
+
+    # --- Vaultwarden ---------------------------------------------------------
+    # Password manager behind bitwarden.example.com.
+    # Reproduces the old startVaultwarden.sh exactly: same data dir (SQLite,
+    # owned by homelab, no userns remapping), same port for Caddy -- now bound
+    # to localhost only, Caddy is the one client. The admin page stays OFF:
+    # no ADMIN_TOKEN is set on purpose.
+    #
+    # SSL_CERT_FILE points it at the HOST's CA bundle, which Ubuntu keeps
+    # patched (the Oct 2026 eMudhra distrust), instead of the image's own copy.
+    # A single-file mount, so host CA updates apply on the next restart.
+    - role: rootless_container
+      vars:
+        rc_name: vaultwarden
+        rc_image: "docker.io/vaultwarden/server:{{ vaultwarden_version }}"
+        rc_ports: ["{{ vaultwarden_port }}:80"]
+        rc_restart_policy: always
+        rc_environment:
+          WEBSOCKET_ENABLED: "true"
+          SSL_CERT_FILE: /etc/ssl/host-ca-certificates.crt
+        rc_volumes:
+          - ["{{ vaultwarden_data }}", "/data"]
+          - ["/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/host-ca-certificates.crt:ro"]
+      tags: [vaultwarden]
+
+    # --- HedgeDoc ------------------------------------------------------------
+    # docs.example.com. Was a pod; Podman 4.9 cannot express Quadlet pods, so
+    # the database owns a shared network and the app reaches it by name. Same
+    # database volume, same uploads dir, same secrets (now
+    # in the vault), same port for Caddy. Anonymous notes stay ON on purpose.
+    #
+    # The database image floats on 16-alpine: Postgres patch releases within
+    # 16 are drop-in. A move to 17 needs a dump and restore, by hand.
+    - role: rootless_container
+      vars:
+        rc_name: hedgedoc-db
+        rc_image: "{{ hedgedoc_db_image }}"
+        rc_create_network: true
+        rc_restart_policy: always
+        rc_environment:
+          POSTGRES_DB: hedgedoc
+          POSTGRES_USER: hedgedoc
+        rc_secret_environment:
+          POSTGRES_PASSWORD: "{{ vault_hedgedoc_db_password }}"
+        rc_volumes:
+          - ["hedgedoc-db-data", "/var/lib/postgresql/data"]
+        # Postgres flushes and shuts down cleanly on SIGINT within seconds.
+        rc_podman_args:
+          - "PodmanArgs=--stop-timeout=30"
+      tags: [hedgedoc]
+
+    - role: rootless_container
+      vars:
+        rc_name: hedgedoc
+        rc_image: "quay.io/hedgedoc/hedgedoc:{{ hedgedoc_version }}"
+        rc_ports: ["{{ hedgedoc_port }}:3000"]
+        rc_networks: ["hedgedoc-db"]
+        rc_restart_policy: always
+        rc_environment:
+          CMD_DOMAIN: "{{ hedgedoc_domain }}"
+          CMD_URL_ADDPORT: "false"
+          CMD_PROTOCOL_USESSL: "true"
+          CMD_ALLOW_ANONYMOUS: "true"
+          CMD_DB_DIALECT: postgres
+          CMD_DB_HOST: hedgedoc-db
+          CMD_DB_PORT: "5432"
+          CMD_DB_DATABASE: hedgedoc
+          CMD_DB_NAME: hedgedoc
+          CMD_DB_USERNAME: hedgedoc
+          CMD_DB_USER: hedgedoc
+        rc_secret_environment:
+          CMD_DB_PASSWORD: "{{ vault_hedgedoc_db_password }}"
+          # Never change it: every logged-in browser would be signed out.
+          CMD_SESSION_SECRET: "{{ vault_hedgedoc_session_secret }}"
+        rc_volumes:
+          - ["{{ hedgedoc_root }}/uploads", "/hedgedoc/public/uploads"]
+        # Restarts with the database, so it never holds a dead connection.
+        rc_unit_args:
+          - "Requires=hedgedoc-db.service"
+          - "After=hedgedoc-db.service"
+          - "PartOf=hedgedoc-db.service"
+      tags: [hedgedoc]
+
+    # --- CouchDB (Obsidian sync) ---------------------------------------------
+    # notes.example.com. The sync hub of Obsidian's Self-hosted LiveSync
+    # plugin: every device keeps the whole vault, CouchDB relays the changes
+    # and holds one more copy. The notes arrive end-to-end encrypted, so the
+    # server never sees their content. Localhost only; Caddy is the one client.
+    #
+    # Runs as the image's couchdb user (5984) from the start. As root, the
+    # entrypoint chowns everything under /opt/couchdb under `set -e` and dies
+    # silently on the read-only config file. The named volume takes its
+    # ownership from the image, so the data dir is couchdb's anyway.
+    #
+    # The settings LiveSync needs are in couchdb-livesync.ini.j2. The admin
+    # login is Ansible's only; the apps get the obsidian user (role
+    # couchdb_livesync). Backed up as files from the volume: CouchDB only
+    # ever appends to its database files, so a copy taken while it runs is
+    # consistent.
+    - role: rootless_container
+      vars:
+        rc_name: couchdb
+        rc_image: "docker.io/library/couchdb:{{ couchdb_version }}"
+        rc_ports: ["{{ couchdb_port }}:5984"]
+        rc_user: "5984:5984"
+        rc_restart_policy: always
+        rc_environment:
+          COUCHDB_USER: "{{ couchdb_admin_user }}"
+        rc_secret_environment:
+          COUCHDB_PASSWORD: "{{ vault_couchdb_admin_password }}"
+          # Signs login cookies. Fixed, so a new container signs no one out.
+          COUCHDB_SECRET: "{{ vault_couchdb_secret }}"
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/overrides/couchdb-livesync.ini.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/couchdb-livesync.ini"
+        rc_volumes:
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/couchdb-livesync.ini", "/opt/couchdb/etc/local.d/10-livesync.ini:ro"]
+          - ["couchdb-data", "/opt/couchdb/data"]
+        # It flushes and stops within seconds; give it the same as Postgres.
+        rc_podman_args:
+          - "PodmanArgs=--stop-timeout=30"
+      tags: [couchdb]
+
+    # The obsidian login and the notes database, once CouchDB is up.
+    - role: couchdb_livesync
+      tags: [couchdb]
+
+    # --- Immich ---------------------------------------------------------------
+    # photos.example.com. Was a podman compose stack; now four Quadlet units on
+    # a network owned by the database. Each keeps its compose container name
+    # and its compose network alias (database, redis, immich-machine-learning),
+    # which are the hostnames Immich uses by default, so no Immich setting
+    # changes. Photos stay on the external drive, the database on the
+    # internal disk, the model cache in its volume.
+    #
+    # Server and machine learning always share immich_version. The database
+    # and Valkey images are pinned by digest, as upstream's compose file does;
+    # a database image change is an upstream-guided migration, by hand.
+    - role: rootless_container
+      vars:
+        rc_name: immich_postgres
+        rc_image: "{{ immich_db_image }}"
+        rc_create_network: true
+        rc_restart_policy: always
+        rc_environment:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: immich
+          POSTGRES_INITDB_ARGS: "--data-checksums"
+        rc_secret_environment:
+          POSTGRES_PASSWORD: "{{ vault_immich_db_password }}"
+        rc_volumes:
+          - ["{{ immich_db_data }}", "/var/lib/postgresql/data"]
+        rc_podman_args:
+          - "PodmanArgs=--network-alias=database --shm-size=128m --stop-timeout=60"
+        rc_systemd_args:
+          - "TimeoutStopSec=90"
+      tags: [immich]
+
+    - role: rootless_container
+      vars:
+        rc_name: immich_redis
+        rc_image: "{{ immich_redis_image }}"
+        rc_networks: ["immich_postgres"]
+        rc_restart_policy: always
+        rc_podman_args:
+          - "PodmanArgs=--network-alias=redis"
+      tags: [immich]
+
+    - role: rootless_container
+      vars:
+        rc_name: immich_machine_learning
+        rc_image: "ghcr.io/immich-app/immich-machine-learning:{{ immich_version }}"
+        rc_networks: ["immich_postgres"]
+        rc_restart_policy: always
+        rc_environment:
+          TZ: "{{ immich_tz }}"
+        rc_volumes:
+          - ["immich_model-cache", "/cache"]
+        rc_podman_args:
+          - "PodmanArgs=--network-alias=immich-machine-learning"
+        rc_systemd_args:
+          # A new version's image is ~1 GB; a first start may have to pull it.
+          - "TimeoutStartSec=15min"
+      tags: [immich]
+
+    - role: rootless_container
+      vars:
+        rc_name: immich_server
+        rc_image: "ghcr.io/immich-app/immich-server:{{ immich_version }}"
+        rc_ports: ["{{ immich_port }}:2283"]
+        rc_networks: ["immich_postgres"]
+        rc_restart_policy: always
+        rc_environment:
+          TZ: "{{ immich_tz }}"
+          DB_USERNAME: postgres
+          DB_DATABASE_NAME: immich
+        rc_secret_environment:
+          DB_PASSWORD: "{{ vault_immich_db_password }}"
+        rc_volumes:
+          - ["{{ immich_library }}", "/data"]
+          - ["/etc/localtime", "/etc/localtime:ro"]
+        rc_unit_args:
+          - "Requires=immich_postgres.service immich_redis.service"
+          - "After=immich_postgres.service immich_redis.service"
+          - "PartOf=immich_postgres.service"
+        rc_systemd_args:
+          - "TimeoutStartSec=15min"
+      tags: [immich]
+
+    # --- Renovate ----------------------------------------------------------
+    # Daily version check of this repository (see renovate.json). A job, not
+    # a service: rc_state stopped leaves the unit without [Install], so nothing
+    # starts it at boot; renovate.timer (post_tasks) starts it, it runs a few
+    # minutes, and the container is removed when it exits. No cache volume:
+    # the image runs as uid 12021, which could not write to a fresh volume,
+    # and a run of a minute or two does not need one.
+    #
+    # Skipped entirely until vault_renovate_github_token exists: a
+    # fine-grained token limited to TravisPasta/homelab (Contents,
+    # Pull requests, Issues and Commit statuses: read and write).
+    - role: rootless_container
+      vars:
+        rc_name: renovate
+        rc_image: "docker.io/renovate/renovate:{{ renovate_version }}"
+        rc_state: stopped
+        rc_restart_policy: "no"
+        rc_environment:
+          RENOVATE_PLATFORM: github
+          RENOVATE_REPOSITORIES: TravisPasta/homelab
+          # renovate.json is in the repo, so there is nothing to onboard.
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_REQUIRE_CONFIG: required
+          # Commits on its PR branches under the owner's GitHub noreply address
+          # instead of Mend's default bot address, so GitHub links them to
+          # the account the token belongs to.
+          RENOVATE_GIT_AUTHOR: "Renovate <renovate@example.com>"
+          LOG_LEVEL: info
+        rc_secret_environment:
+          RENOVATE_TOKEN: "{{ vault_renovate_github_token }}"
+        rc_systemd_args:
+          # Pulling the ~1 GB image counts towards the start timeout.
+          - "TimeoutStartSec=30min"
+      when: vault_renovate_github_token is defined
+      tags: [renovate]
+
+    # --- Monitoring ----------------------------------------------------------
+    # Prometheus + Alertmanager + Grafana for metrics, Loki + Alloy for the
+    # journal, and three exporters. Settings in group_vars/all/monitoring.yml,
+    # configs in files/monitoring/, alert rules in files/monitoring/alerts.yml.j2.
+    #
+    # All on the HOST network: node_exporter must see the host's
+    # interfaces, and a rootless bridge network cannot reach the host's
+    # 127.0.0.1, so a shared Podman network would buy nothing. Every one of
+    # them listens on 127.0.0.1 only -- except Grafana, which the LAN and
+    # WireGuard reach on its port (ufw keeps the internet out; Grafana's
+    # login is the last layer).
+    #
+    # The data volumes are on the SSD. Most images run as a fixed non-root
+    # uid that cannot enter /home/homelab (0750) for the config files, so they
+    # run as container root -- which, rootless, is homelab.
+    - role: monitoring
+      tags: [monitoring, tserver-metrics, grafana]
+
+    # Dynamic DNS for ddns_domains, every minute (was cron every 30 min).
+    # After monitoring: its metrics land in the same textfile directory.
+    - role: ddns
+      when: ddns_domains | length > 0
+      tags: [ddns]
+
+    # Host metrics. keep-id makes it homelab inside too: the system D-Bus
+    # checks that the uid a client claims is its real one, which a remapped
+    # uid fails, and the systemd collector needs the bus. The host's / is
+    # visible read-only under /host (filesystems, the textfile directories).
+    - role: rootless_container
+      vars:
+        rc_name: node-exporter
+        rc_image: "docker.io/prom/node-exporter:{{ node_exporter_version }}"
+        rc_networks: ["host"]
+        rc_userns: keep-id
+        rc_user: "{{ ansible_facts.user_uid }}:{{ ansible_facts.user_gid }}"
+        rc_restart_policy: always
+        rc_environment:
+          DBUS_SYSTEM_BUS_ADDRESS: "unix:path=/host/run/dbus/system_bus_socket"
+        rc_volumes:
+          - ["/", "/host:ro,rslave"]
+        rc_podman_args:
+          - >-
+            Exec=--path.rootfs=/host
+            --web.listen-address=127.0.0.1:{{ monitoring_node_exporter_port }}
+            --collector.systemd
+            --collector.filesystem.mount-points-exclude=^/(dev|proc|run|sys|etc|home/[^/]+/[.]local/share/containers/)
+            --collector.textfile.directory=/host{{ monitoring_textfile_dir }}
+            --collector.textfile.directory=/host{{ monitoring_textfile_root_dir }}
+      tags: [monitoring, node-exporter]
+
+    # Per-container metrics, from homelab's podman socket (cAdvisor needs root).
+    # The socket's directory, not the socket: it survives a socket restart.
+    - role: rootless_container
+      vars:
+        rc_name: podman-exporter
+        rc_image: "quay.io/navidys/prometheus-podman-exporter:{{ podman_exporter_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_environment:
+          CONTAINER_HOST: "unix:///run/podman/podman.sock"
+        rc_volumes:
+          - ["/run/user/{{ ansible_facts.user_uid }}/podman", "/run/podman"]
+        rc_podman_args:
+          - >-
+            Exec=--web.listen-address=127.0.0.1:{{ monitoring_podman_exporter_port }}
+            --collector.enhance-metrics
+      tags: [monitoring, podman-exporter]
+
+    - role: rootless_container
+      vars:
+        rc_name: blackbox-exporter
+        rc_image: "docker.io/prom/blackbox-exporter:{{ blackbox_exporter_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/monitoring/blackbox.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/blackbox.yml"
+        rc_volumes:
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/blackbox.yml", "/etc/blackbox/blackbox.yml:ro"]
+        rc_podman_args:
+          - >-
+            Exec=--config.file=/etc/blackbox/blackbox.yml
+            --web.listen-address=127.0.0.1:{{ monitoring_blackbox_port }}
+      tags: [monitoring, blackbox-exporter]
+
+    # 180 days of metrics, at most 20 GB, in the prometheus-data volume.
+    - role: rootless_container
+      vars:
+        rc_name: prometheus
+        rc_image: "docker.io/prom/prometheus:{{ prometheus_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/monitoring/prometheus.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/prometheus.yml"
+          - src: "{{ playbook_dir }}/files/monitoring/alerts.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/prometheus-alerts.yml"
+        rc_volumes:
+          - ["prometheus-data", "/prometheus"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/prometheus.yml", "/etc/prometheus/prometheus.yml:ro"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/prometheus-alerts.yml", "/etc/prometheus/alerts.yml:ro"]
+        rc_podman_args:
+          - >-
+            Exec=--config.file=/etc/prometheus/prometheus.yml
+            --storage.tsdb.path=/prometheus
+            --storage.tsdb.retention.time={{ monitoring_prometheus_retention }}
+            --storage.tsdb.retention.size={{ monitoring_prometheus_retention_size }}
+            --web.listen-address=127.0.0.1:{{ monitoring_prometheus_port }}
+          # Time to write the head block out cleanly.
+          - "PodmanArgs=--stop-timeout=60"
+        rc_systemd_args:
+          - "TimeoutStopSec=90"
+      tags: [monitoring, prometheus]
+
+    # Sends to the same Telegram bot and chat as the update run. The config
+    # file holds the bot token, hence a secret config file. No clustering.
+    - role: rootless_container
+      vars:
+        rc_name: alertmanager
+        rc_image: "docker.io/prom/alertmanager:{{ alertmanager_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_secret_config_files:
+          - src: "{{ playbook_dir }}/files/monitoring/alertmanager.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/alertmanager.yml"
+        rc_volumes:
+          - ["alertmanager-data", "/alertmanager"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/alertmanager.yml", "/etc/alertmanager/alertmanager.yml:ro"]
+        rc_podman_args:
+          - >-
+            Exec=--config.file=/etc/alertmanager/alertmanager.yml
+            --storage.path=/alertmanager
+            --web.listen-address=127.0.0.1:{{ monitoring_alertmanager_port }}
+            --cluster.listen-address=
+      tags: [monitoring, alertmanager]
+
+    # 90 days of logs in the loki-data volume.
+    - role: rootless_container
+      vars:
+        rc_name: loki
+        rc_image: "docker.io/grafana/loki:{{ loki_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/monitoring/loki.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/loki.yml"
+        rc_volumes:
+          - ["loki-data", "/loki"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/loki.yml", "/etc/loki/loki.yml:ro"]
+        rc_podman_args:
+          - "Exec=-config.file=/etc/loki/loki.yml"
+          - "PodmanArgs=--stop-timeout=30"
+      tags: [monitoring, loki]
+
+    # Ships the journal to Loki. homelab reads the system journal through the
+    # adm group (an ACL on /var/log/journal); keep-groups carries that group
+    # into the container, where it is otherwise dropped.
+    - role: rootless_container
+      vars:
+        rc_name: alloy
+        rc_image: "docker.io/grafana/alloy:{{ alloy_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/monitoring/config.alloy.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/config.alloy"
+        rc_volumes:
+          - ["alloy-data", "/var/lib/alloy/data"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/config.alloy", "/etc/alloy/config.alloy:ro"]
+          - ["/var/log/journal", "/var/log/journal:ro"]
+          - ["/etc/machine-id", "/etc/machine-id:ro"]
+        rc_podman_args:
+          - "PodmanArgs=--group-add=keep-groups"
+          - >-
+            Exec=run --server.http.listen-addr=127.0.0.1:{{ monitoring_alloy_port }}
+            --storage.path=/var/lib/alloy/data --disable-reporting
+            /etc/alloy/config.alloy
+      tags: [monitoring, alloy]
+
+    # Datasources and dashboards are provisioned from the repo; the volume
+    # holds only users, preferences and annotations. The admin password is
+    # read on the very first start only -- after that it lives in Grafana's
+    # database (change it there, or reset it with `grafana cli`).
+    - role: rootless_container
+      vars:
+        rc_name: grafana
+        rc_image: "docker.io/grafana/grafana:{{ grafana_version }}"
+        rc_networks: ["host"]
+        rc_user: "0:0"
+        rc_restart_policy: always
+        rc_environment:
+          GF_SERVER_HTTP_PORT: "{{ monitoring_grafana_port }}"
+          GF_SERVER_ROOT_URL: "{{ monitoring_grafana_root_url }}"
+          GF_AUTH_ANONYMOUS_ENABLED: "false"
+          GF_USERS_ALLOW_SIGN_UP: "false"
+          GF_SECURITY_DISABLE_GRAVATAR: "true"
+          # Its /metrics would be open to the LAN without a login.
+          GF_METRICS_ENABLED: "false"
+          # Renovate tracks the version; no phoning home.
+          GF_ANALYTICS_REPORTING_ENABLED: "false"
+          GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+          GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+          GF_NEWS_NEWS_FEED_ENABLED: "false"
+          # Alertmanager does the alerting; Grafana's own engine would only
+          # idle along (and with it go Grafana's alerting and silences pages:
+          # silences are set with amtool).
+          GF_UNIFIED_ALERTING_ENABLED: "false"
+          # No plugins downloaded at start (Grafana 13 fetched seven, 121 MB,
+          # traces and profiling apps nobody uses here). Loki and Prometheus
+          # are bundled with Grafana itself.
+          GF_PLUGINS_PREINSTALL_DISABLED: "true"
+          # Every bundled datasource otherwise runs as its own backend
+          # process (~25-40 MB each); only Prometheus and Loki are used.
+          GF_PLUGINS_DISABLE_PLUGINS: >-
+            {{ ['elasticsearch', 'grafana-postgresql-datasource',
+                'grafana-pyroscope-datasource', 'influxdb', 'mssql', 'mysql',
+                'opentsdb', 'stackdriver', 'tempo', 'zipkin', 'jaeger',
+                'grafana-advisor-app', 'grafana-exploretraces-app',
+                'grafana-pyroscope-app'] | join(',') }}
+        rc_secret_environment:
+          GF_SECURITY_ADMIN_PASSWORD: "{{ vault_grafana_admin_password }}"
+        rc_config_files:
+          - src: "{{ playbook_dir }}/files/monitoring/grafana-datasources.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/grafana-datasources.yml"
+          - src: "{{ playbook_dir }}/files/monitoring/grafana-dashboards.yml.j2"
+            dest: "{{ ansible_facts.env.HOME }}/.config/homelab/grafana-dashboards.yml"
+        rc_volumes:
+          - ["grafana-data", "/var/lib/grafana"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/grafana-datasources.yml", "/etc/grafana/provisioning/datasources/tserver.yml:ro"]
+          - ["{{ ansible_facts.env.HOME }}/.config/homelab/grafana-dashboards.yml", "/etc/grafana/provisioning/dashboards/tserver.yml:ro"]
+          - ["{{ monitoring_dashboards_dir }}", "/etc/grafana/dashboards:ro"]
+      tags: [monitoring, grafana]
+
+    # --- Weekly safe-update run and daily watchdog -------------------------
+    # Runs on the server against itself, after Renovate: deploys what was
+    # merged on main one service at a time (snapshot, health check, automatic
+    # rollback) and reports on Telegram. See roles/update_run/README.md.
+    # Skipped until the bot's token is in the vault.
+    - role: update_run
+      when: vault_tserver_telegram_token is defined
+      tags: [update-run]
+
+    # --- Everything else still lives outside Ansible -----------------------
+    # No root containers at all. Two root timers are installed by hand: the
+    # backup (files/backup) and the SMART readings (files/monitoring-root).
+    # Caddy, ufw, sshd and WireGuard are configured by hand too (see the
+    # README, "Not in here").
+
+  post_tasks:
+    # The daily trigger for the renovate job above.
+    - name: Install the Renovate timer
+      ansible.builtin.copy:
+        dest: "{{ ansible_facts.env.HOME }}/.config/systemd/user/renovate.timer"
+        mode: "0644"
+        content: |
+          # Managed by Ansible (site.yml). Starts renovate.service on renovate_schedule (daily).
+          [Unit]
+          Description=Daily Renovate run for homelab
+
+          [Timer]
+          OnCalendar={{ renovate_schedule }}
+          RandomizedDelaySec=10m
+          # A run missed while the server was off is made up at the next boot.
+          Persistent=true
+
+          [Install]
+          WantedBy=timers.target
+      register: renovate_timer
+      when: vault_renovate_github_token is defined
+      tags: [renovate]
+
+    # In --check the timer file was not really written on a first converge,
+    # so systemd cannot know it yet; tolerated there, as rootless_container
+    # does for its units.
+    - name: Enable the Renovate timer
+      ansible.builtin.systemd_service:
+        name: renovate.timer
+        scope: user
+        daemon_reload: "{{ renovate_timer.changed }}"
+        enabled: true
+        state: started
+      register: renovate_timer_enable
+      ignore_errors: true
+      failed_when: not ansible_check_mode and renovate_timer_enable.failed
+      when: vault_renovate_github_token is defined
+      tags: [renovate]

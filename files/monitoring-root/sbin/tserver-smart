@@ -1,0 +1,83 @@
+#!/bin/bash
+# SMART readings of every disk, for node_exporter's textfile collector.
+# Installed by files/monitoring-root/install.sh (homelab); runs as
+# root from tserver-smart.timer every 30 minutes.
+#
+# A drive in standby is NOT woken (-n standby): its last readings are written
+# again from the cache, with smart_device_active 0 and
+# smart_last_check_timestamp_seconds showing how old they are. USB drives are
+# read through SAT passthrough (-d sat).
+#
+# Usage: tserver-smart [--print]   (--print: show the result, write nothing)
+set -uo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+
+OUT=/var/lib/node-exporter-textfile
+CACHE=/var/lib/tserver-smart
+# The ATA attributes worth keeping; the alerts use the first four.
+ATTRS='^(Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Reported_Uncorrect|Reallocated_Event_Count|UDMA_CRC_Error_Count|Spin_Retry_Count|Power_Cycle_Count|Load_Cycle_Count|Wear_Leveling_Count|Total_LBAs_Written)$'
+
+# Metric lines for one disk, read fresh. Empty if smartctl had nothing.
+read_disk() { # name json
+	jq -r --arg d "$1" --arg re "$ATTRS" --arg now "$(date +%s)" '
+		def l: "disk=\"\($d)\"";
+		def clean: tostring | gsub("[\"\\\\]"; "");
+		select(.smart_status != null) |
+		"smart_device_info{\(l),model=\"\((.model_name // .scsi_model_name // "") | clean)\",serial=\"\((.serial_number // "") | clean)\",type=\"\(.device.type // "" | clean)\"} 1",
+		"smart_device_health_ok{\(l)} \(if .smart_status.passed then 1 else 0 end)",
+		(select(.temperature.current != null) | "smart_temperature_celsius{\(l)} \(.temperature.current)"),
+		(select(.power_on_time.hours != null) | "smart_power_on_hours{\(l)} \(.power_on_time.hours)"),
+		(.ata_smart_attributes.table[]? | select(.name | test($re)) |
+			"smart_attribute_raw{\(l),id=\"\(.id)\",attribute=\"\(.name)\"} \(.raw.value)",
+			"smart_attribute_value{\(l),id=\"\(.id)\",attribute=\"\(.name)\"} \(.value)"),
+		# Samsung SATA SSDs: the normalised wear-levelling value counts down from 100.
+		(.ata_smart_attributes.table[]? | select(.name == "Wear_Leveling_Count") |
+			"smart_ssd_life_left_percent{\(l)} \(.value)"),
+		"smart_last_check_timestamp_seconds{\(l)} \($now)"
+	' <<<"$2" 2>/dev/null
+}
+
+collect() {
+	local name tran size dev json lines
+	while read -r name tran size; do
+		# The card reader's empty slots report a size of 0.
+		[ "$size" -gt 0 ] || continue
+		dev=/dev/$name
+		args=(-a -j -n standby)
+		[ "$tran" = usb ] && args+=(-d sat)
+		json=$(smartctl "${args[@]}" "$dev" 2>/dev/null)
+		lines=$(read_disk "$name" "$json")
+		if [ -n "$lines" ]; then
+			[ "$PRINT" = 1 ] || printf '%s\n' "$lines" >"$CACHE/$name.prom"
+			printf '%s\n' "$lines" "smart_device_active{disk=\"$name\"} 1"
+		elif jq -e '[.smartctl.messages[]?.string] | any(test("STANDBY|SLEEP"))' >/dev/null 2>&1 <<<"$json"; then
+			[ -s "$CACHE/$name.prom" ] && cat "$CACHE/$name.prom"
+			echo "smart_device_active{disk=\"$name\"} 0"
+		else
+			# No SMART through this enclosure, or the disk did not answer.
+			echo "smart_device_readable{disk=\"$name\"} 0"
+		fi
+	done < <(lsblk -dbn -o NAME,TRAN,SIZE,TYPE | awk '$4 == "disk" && $2 ~ /^(sata|usb|nvme|sas)$/ {print $1, $2, $3}')
+	echo "tserver_smart_last_run_timestamp_seconds $(date +%s)"
+}
+
+# The text format wants each metric's lines together: sort by name (stable),
+# and give each metric its TYPE line.
+format() {
+	sort -s -t'{' -k1,1 | awk '{
+		n = $1; sub(/[{ ].*/, "", n)
+		if (n != last) { print "# TYPE " n " gauge"; last = n }
+		print
+	}'
+}
+
+PRINT=0
+[ "${1:-}" = --print ] && PRINT=1
+if [ "$PRINT" = 1 ]; then
+	collect | format
+	exit 0
+fi
+mkdir -p "$OUT" "$CACHE"
+chmod 0755 "$OUT"
+collect | format >"$OUT/.smart.prom.tmp" && chmod 0644 "$OUT/.smart.prom.tmp" &&
+	mv -f "$OUT/.smart.prom.tmp" "$OUT/smart.prom"

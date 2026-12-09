@@ -1,0 +1,258 @@
+# Managed by Ansible (files/monitoring/alerts.yml.j2). Prometheus alert rules.
+#
+# severity: critical -> Telegram with sound; warning -> Telegram, silent.
+# summary is the one line the Telegram message shows per alert.
+#
+# The tserver_* metrics come from tserver-metrics (roles/monitoring), the
+# smart_* ones from the root timer tserver-smart (files/monitoring-root).
+{% set mounts = monitoring_mountpoints | join('|') %}
+groups:
+  # Always firing. Alertmanager drops it; tserver-watchdog checks that it is
+  # there, which proves Prometheus, the rules and Alertmanager all work.
+  - name: meta
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: The monitoring pipeline is alive.
+{% raw %}
+      - alert: TargetDown
+        expr: up == 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Prometheus cannot scrape {{ $labels.job }} ({{ $labels.instance }})."
+
+      - alert: MetricsScriptStale
+        expr: time() - tserver_metrics_last_run_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tserver-metrics last ran {{ $value | humanizeDuration }} ago (backup and unit checks are blind)."
+
+      - alert: SmartScriptStale
+        expr: time() - tserver_smart_last_run_timestamp_seconds > 3 * 3600
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tserver-smart (root timer) last ran {{ $value | humanizeDuration }} ago."
+
+  - name: host
+    rules:
+      - alert: MemoryLow
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of RAM is available."
+
+      - alert: OomKill
+        expr: increase(node_vmstat_oom_kill[30m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "The kernel's OOM killer ended a process in the last 30 min (journal: 'Out of memory')."
+
+      - alert: CpuTemperatureHigh
+        expr: max by (instance) (node_hwmon_temp_celsius{chip=~"platform_coretemp.*"}) > 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CPU at {{ $value }} °C for 10 min."
+
+      - alert: SystemdUnitFailed
+        expr: node_systemd_unit_state{state="failed"} == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "System unit {{ $labels.name }} has failed."
+{% endraw %}
+
+  - name: storage
+    rules:
+      # absent() carries the mountpoint label over from the selector.
+      - alert: DriveNotMounted
+        expr: |
+{% for m in monitoring_mountpoints %}
+          {{ 'or ' if not loop.first }}absent(node_filesystem_size_bytes{mountpoint="{{ m }}"})
+{% endfor %}
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+{% raw %}
+          summary: "{{ $labels.mountpoint }} is not mounted."
+{% endraw %}
+
+      - alert: DiskAlmostFull
+        expr: (1 - node_filesystem_avail_bytes{mountpoint=~"{{ mounts }}"} / node_filesystem_size_bytes) * 100 >= 95
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+{% raw %}
+          summary: "{{ $labels.mountpoint }} is {{ $value | printf \"%.0f\" }} % full."
+{% endraw %}
+
+      - alert: DiskAlmostFull
+        expr: |
+          (1 - node_filesystem_avail_bytes{mountpoint=~"{{ mounts }}"} / node_filesystem_size_bytes) * 100 >= 90
+          unless
+          (1 - node_filesystem_avail_bytes{mountpoint=~"{{ mounts }}"} / node_filesystem_size_bytes) * 100 >= 95
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+{% raw %}
+          summary: "{{ $labels.mountpoint }} is {{ $value | printf \"%.0f\" }} % full."
+{% endraw %}
+
+      # Downloads fill the drives in bursts, so this looks at a whole day and
+      # only once less than a fifth is left.
+      - alert: DiskWillFillSoon
+        expr: |
+          predict_linear(node_filesystem_avail_bytes{mountpoint=~"{{ mounts }}"}[24h], 7 * 86400) < 0
+          and node_filesystem_avail_bytes / node_filesystem_size_bytes < 0.20
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+{% raw %}
+          summary: "At the rate of the last 24 h, {{ $labels.mountpoint }} is full within 7 days."
+
+      - alert: SmartHealthFailed
+        expr: smart_device_health_ok == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "SMART: {{ $labels.disk }} reports its overall health as FAILED. Back it up and replace it."
+
+      - alert: SmartSectorsGrowing
+        expr: |
+          delta(smart_attribute_raw{attribute=~"Reallocated_Sector_Ct|Current_Pending_Sector|Offline_Uncorrectable|Reported_Uncorrect"}[24h]) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "SMART: {{ $labels.attribute }} on {{ $labels.disk }} rose by {{ $value }} in 24 h (now failing sectors)."
+
+      - alert: DiskTemperatureHigh
+        expr: smart_temperature_celsius > 55
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.disk }} at {{ $value }} °C for 30 min."
+
+      - alert: SsdWearHigh
+        expr: smart_ssd_life_left_percent < 20
+        labels:
+          severity: warning
+        annotations:
+          summary: "SSD {{ $labels.disk }} has {{ $value }} % of its rated life left."
+
+  - name: services
+    rules:
+      # Quadlet units that should run (they have an [Install] section).
+      - alert: ServiceDown
+        expr: tserver_user_unit_expected == 1 and on(unit) tserver_user_unit_active == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.unit }} is not running."
+
+      - alert: UserUnitFailed
+        expr: tserver_user_unit_failed == 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "User unit {{ $labels.unit }} has failed."
+
+      - alert: ServiceCrashLooping
+        expr: increase(tserver_user_unit_restarts_total[1h]) > 3
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.unit }} restarted {{ $value | printf \"%.0f\" }} times in the last hour."
+
+      - alert: ContainerUnhealthy
+        expr: podman_container_health == 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Container {{ $labels.name }} reports unhealthy."
+
+      - alert: BackupFailed
+        expr: tserver_backup_last_run_ok == 0
+        labels:
+          severity: critical
+        annotations:
+          summary: "The last restic backup did not end ok (see tserver-backup-status)."
+
+      - alert: BackupTooOld
+        expr: time() - tserver_backup_last_success_timestamp_seconds > 60 * 3600
+        labels:
+          severity: critical
+        annotations:
+          summary: "The last successful backup was {{ $value | humanizeDuration }} ago (expected every 48 h)."
+
+  - name: sites
+    rules:
+      # Not for 20 minutes after the public address changed (the nightly
+      # reconnect): resolvers keep the old address for up to the 10-minute
+      # TTL. Whether the records are right is DnsRecordStale's job.
+      - alert: SiteDown
+        expr: |
+          probe_success{job="probe-https"} == 0
+          unless on() (time() - tserver_public_ip_change_timestamp_seconds < 1200)
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.instance }} does not answer correctly over HTTPS."
+
+      # Porkbun's own nameserver still serves an old address: every public
+      # name (and WireGuard by name) is unreachable from outside.
+      - alert: DnsRecordStale
+        expr: tserver_ddns_record_matches == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "The {{ $labels.type }} record of {{ $labels.name }} still points to an old address (10 min after the change)."
+
+      - alert: DdnsFailing
+        expr: tserver_ddns_last_run_success == 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tserver-ddns has failed for 15 min (Fritz!Box not answering over UPnP, or Porkbun refusing). See journalctl --user -u tserver-ddns."
+
+      - alert: DdnsStale
+        expr: time() - tserver_ddns_last_run_timestamp_seconds > 600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "tserver-ddns has not run for {{ $value | humanizeDuration }} (its timer is meant to run every minute)."
+
+      # Caddy renews at 30 days left, so under 14 means renewal is failing.
+      - alert: CertificateExpiringSoon
+        expr: probe_ssl_earliest_cert_expiry{job="probe-https"} - time() < 14 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "The certificate of {{ $labels.instance }} expires in {{ $value | humanizeDuration }}."
+{% endraw %}

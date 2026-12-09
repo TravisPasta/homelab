@@ -1,0 +1,16 @@
+# Managed by Ansible (role update_run). The repository's ansible.cfg, for
+# runs on the server against itself: absolute paths, the venv's collections,
+# and no vault password file (the checkout has no vault).
+[defaults]
+inventory           = {{ update_run_dir }}/repo/inventory/hosts.yml
+roles_path          = {{ update_run_dir }}/repo/roles
+collections_path    = {{ update_run_dir }}/collections
+interpreter_python  = auto_silent
+stdout_callback     = default
+callback_result_format = yaml
+display_skipped_hosts  = False
+nocows = 1
+retry_files_enabled = False
+
+[privilege_escalation]
+become = False

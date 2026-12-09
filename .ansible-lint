@@ -1,0 +1,8 @@
+---
+# The role variables keep their short prefixes (rc_, ib_, ...): they are the
+# interface of each role and read better in site.yml than the role name.
+skip_list:
+  - var-naming[no-role-prefix]
+exclude_paths:
+  - .cache/
+  - collections/

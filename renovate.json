@@ -1,0 +1,221 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Runs daily on tserver (renovate.timer, see site.yml) and only reads the",
+    "versions marked with a `# renovate:` comment in group_vars/all/versions.yml.",
+    "Merging a PR only changes versions.yml; deploying is a separate step.",
+    "Every rule with automerge also puts its updates into one group, \"self-merging",
+    "versions\": after an automerge Renovate stops the run and starts over only",
+    "once, so with one PR per image it merged two per run and never got to the",
+    "review PRs or the Dependency Dashboard while more were waiting (#26). One",
+    "group is one automerge per run, whatever the backlog. prConcurrentLimit 0:",
+    "review PRs left open never hold back new ones (the default stops at 10).",
+    "Validated before every commit by .githooks/pre-commit.",
+    "minimumReleaseAgeBehaviour: Docker Hub refuses anonymous tag listings past",
+    "page 10, and these images have so many tags that no release date comes",
+    "back at all. With timestamp-required every update would stay pending",
+    "forever; timestamp-optional applies the 3-day wait only where a date is",
+    "known (ghcr.io, quay.io)."
+  ],
+  "extends": [
+    "config:recommended",
+    ":dependencyDashboard"
+  ],
+  "timezone": "Europe/Berlin",
+  "enabledManagers": [
+    "custom.regex"
+  ],
+  "prHourlyLimit": 0,
+  "prConcurrentLimit": 0,
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "platformAutomerge": false,
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Image versions in versions.yml, each under a `# renovate:` comment",
+      "managerFilePatterns": [
+        "/^group_vars/all/versions\\.yml$/"
+      ],
+      "matchStrings": [
+        "# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\s*\\n[a-z_]+: \"(?<currentValue>[^\"]+)\""
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "LinuxServer.io tags look like 4.0.19.2979-ls323; this also keeps their develop and nightly tags out",
+      "matchPackageNames": [
+        "docker.io/linuxserver/**"
+      ],
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)\\.(?<patch>\\d+)\\.(?<build>\\d+)-ls(?<revision>\\d+)$"
+    },
+    {
+      "description": "Default: every minor and major update waits for a human",
+      "matchUpdateTypes": [
+        "minor",
+        "major"
+      ],
+      "automerge": false,
+      "labels": [
+        "needs-review"
+      ]
+    },
+    {
+      "description": "Stateful, Ansible-deployed: patch updates merge by themselves (3 days after release)",
+      "matchPackageNames": [
+        "docker.io/jellyfin/jellyfin",
+        "docker.io/linuxserver/**"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "self-merging versions",
+      "automerge": true,
+      "labels": [],
+      "ignoreTests": true
+    },
+    {
+      "description": "Low risk: patch and minor updates merge by themselves",
+      "matchPackageNames": [
+        "docker.io/copyparty/ac",
+        "docker.io/renovate/renovate"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "self-merging versions",
+      "automerge": true,
+      "labels": [],
+      "ignoreTests": true
+    },
+    {
+      "description": "Vaultwarden, HedgeDoc and CouchDB: patch releases merge by themselves (the weekly run snapshots their data first); minor ones can migrate the database, so they wait for review",
+      "matchPackageNames": [
+        "docker.io/vaultwarden/server",
+        "quay.io/hedgedoc/hedgedoc",
+        "docker.io/library/couchdb"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "self-merging versions",
+      "automerge": true,
+      "labels": [],
+      "ignoreTests": true
+    },
+    {
+      "description": "Home Assistant: only plain YYYY.M.P releases, never betas (2026.11.0b0). A rule of its own because Renovate refuses allowedVersions next to matchUpdateTypes",
+      "matchPackageNames": [
+        "ghcr.io/home-assistant/home-assistant"
+      ],
+      "allowedVersions": "/^\\d+\\.\\d+\\.\\d+$/"
+    },
+    {
+      "description": "Home Assistant: every monthly release breaks something, so it waits for review; bugfix releases merge by themselves",
+      "matchPackageNames": [
+        "ghcr.io/home-assistant/home-assistant"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "self-merging versions",
+      "automerge": true,
+      "labels": [],
+      "ignoreTests": true
+    },
+    {
+      "description": "Home Assistant monthly releases: the review note",
+      "matchPackageNames": [
+        "ghcr.io/home-assistant/home-assistant"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "major"
+      ],
+      "automerge": false,
+      "labels": [
+        "needs-review"
+      ],
+      "prBodyNotes": [
+        "**Read the \"Backward-incompatible changes\" of every Home Assistant release between the running one and this** (home-assistant.io/blog), for the integrations in use: ZHA, WiZ, Telegram bot, mobile app, Wake-on-LAN, rest_command, HACS. Merging deploys it on the next weekly run, with a snapshot of the config dir and automatic rollback."
+      ]
+    },
+    {
+      "description": "Monitoring exporters and Alloy keep no data worth keeping: patch and minor updates merge by themselves. Only 1.x and later: blackbox-exporter (0.x) is in the patch-only rule below",
+      "matchPackageNames": [
+        "docker.io/prom/node-exporter",
+        "quay.io/navidys/prometheus-podman-exporter",
+        "docker.io/grafana/alloy"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "self-merging versions",
+      "automerge": true,
+      "labels": [],
+      "ignoreTests": true
+    },
+    {
+      "description": "Prometheus, Alertmanager, Loki and Grafana: patch updates merge by themselves (Grafana's database is snapshotted first); minor ones change storage, flags or Grafana's database and wait for review. blackbox-exporter too: below 1.0 a minor release may break its config",
+      "matchPackageNames": [
+        "docker.io/prom/prometheus",
+        "docker.io/prom/alertmanager",
+        "docker.io/grafana/loki",
+        "docker.io/grafana/grafana",
+        "docker.io/prom/blackbox-exporter"
+      ],
+      "matchUpdateTypes": [
+        "patch"
+      ],
+      "groupName": "self-merging versions",
+      "automerge": true,
+      "labels": [],
+      "ignoreTests": true
+    },
+    {
+      "description": "The podman exporter's 2.x is built for Podman 6; the server has 4.9",
+      "matchPackageNames": [
+        "quay.io/navidys/prometheus-podman-exporter"
+      ],
+      "allowedVersions": "<2"
+    },
+    {
+      "description": "Immich ships breaking changes even in minor releases: every update waits for review, patch ones included",
+      "matchPackageNames": [
+        "ghcr.io/immich-app/immich-server"
+      ],
+      "automerge": false,
+      "labels": [
+        "needs-review"
+      ],
+      "prBodyNotes": [
+        "**Read every Immich release note between the running and this version** (breaking changes, required steps). Merging deploys server and machine learning together on the next weekly run, with a database snapshot and automatic rollback."
+      ]
+    },
+    {
+      "description": "Safety net, last so that no rule above can override it: a major update never merges by itself",
+      "matchUpdateTypes": [
+        "major"
+      ],
+      "automerge": false,
+      "labels": [
+        "needs-review"
+      ]
+    },
+    {
+      "description": "Safety net: below 1.0 a minor release may break things like a major one, so it never merges by itself either. groupName null takes it out of the self-merging group, which would otherwise stop merging as a whole",
+      "matchUpdateTypes": [
+        "minor"
+      ],
+      "matchCurrentVersion": "/^v?0\\./",
+      "groupName": null,
+      "automerge": false,
+      "labels": [
+        "needs-review"
+      ]
+    }
+  ]
+}

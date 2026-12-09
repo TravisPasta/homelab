@@ -1,0 +1,119 @@
+---
+argument_specs:
+  main:
+    short_description: Run a Podman container as a rootless Quadlet systemd user unit
+    description:
+      - Writes a Quadlet .container file under the service user's config directory and
+        manages the generated unit through the systemd user instance.
+      - Requires lingering to be enabled for the service user so units start at boot
+        without an interactive login.
+    options:
+      rc_name:
+        type: str
+        required: true
+        description: Container and systemd unit name, without the .service suffix.
+      rc_state:
+        type: str
+        required: false
+        default: running
+        choices: [running, stopped, absent]
+      rc_image:
+        type: str
+        required: false
+        description: Image reference. Required unless rc_state is absent.
+      rc_ports:
+        type: list
+        elements: str
+        required: false
+        default: []
+        description: Port mappings, e.g. "10010:80" or "127.0.0.1:3000:3000".
+      rc_volumes:
+        type: list
+        elements: list
+        required: false
+        default: []
+        description: List of [host_path_or_volume, container_path[:opts]] pairs.
+      rc_networks:
+        type: list
+        elements: str
+        required: false
+        default: []
+      rc_user:
+        type: str
+        required: false
+        default: ""
+        description: >-
+          Quadlet User= value, e.g. "1000:1000". Must match the ownership of any
+          pre-existing volume data, or the container cannot read its own config.
+      rc_userns:
+        type: str
+        required: false
+        default: ""
+        description: >-
+          Quadlet UserNS= value, e.g. "keep-id". Changing this on a service with
+          existing data remaps every uid and will break file ownership -- set it
+          to whatever the data was created under, not to whatever looks tidiest.
+      rc_create_network:
+        type: bool
+        required: false
+        default: false
+        description: >-
+          Create a Podman network named after this container. Containers that
+          need to reach each other join it by name. This is how multi-container
+          services are wired, because Podman 4.9 cannot express Quadlet pods.
+      rc_config_files:
+        type: list
+        elements: dict
+        required: false
+        default: []
+        description: >-
+          Deployment-specific config templated onto the host and bind-mounted
+          over whatever the image ships, as {src, dest} pairs. Lets a stock
+          upstream image be reconfigured without modifying its source repo.
+          Changes trigger a restart.
+      rc_secret_config_files:
+        type: list
+        elements: dict
+        required: false
+        default: []
+        description: >-
+          Same {src, dest} pairs as rc_config_files, for config that embeds a
+          secret the app cannot take from the environment. Written 0600 with
+          logging and diffs disabled. Changes trigger a restart.
+      rc_environment:
+        type: dict
+        required: false
+        default: {}
+      rc_secret_environment:
+        type: dict
+        required: false
+        default: {}
+        description: Written to a 0600 env file with logging and diffs disabled.
+      rc_autoupdate:
+        type: bool
+        required: false
+        default: false
+        description: >-
+          Add AutoUpdate=registry so podman auto-update tracks this container.
+          Only meaningful for images with a moving tag; leave false for pinned
+          or locally built images.
+      rc_unit_args:
+        type: list
+        elements: str
+        required: false
+        default: []
+        description: >-
+          Extra raw lines appended under [Unit], for declaring ordering
+          against other units.
+      rc_podman_args:
+        type: list
+        elements: str
+        required: false
+        default: []
+        description: Extra raw lines appended under [Container].
+      rc_systemd_args:
+        type: list
+        elements: str
+        required: false
+        default: []
+        description: Extra raw lines appended under [Service].

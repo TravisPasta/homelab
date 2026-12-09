@@ -1,0 +1,19 @@
+# Ansible vault key -- NEVER commit
+.vaultkey
+*.vaultkey
+
+# Fact cache / retry / temp
+.cache/
+*.retry
+.ansible/
+
+# Local-only overrides
+inventory/host_vars/*.local.yml
+
+# Editor noise
+.idea/
+.vscode/
+*.swp
+
+# The real vault. Only vault.example.yml is committed in this repo.
+group_vars/all/vault.yml

@@ -1,0 +1,11 @@
+# Installed by files/monitoring-root/install.sh (homelab).
+[Unit]
+Description=SMART readings every 30 minutes
+
+[Timer]
+OnBootSec=2min
+OnCalendar=*:0/30
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

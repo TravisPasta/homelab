@@ -1,0 +1,43 @@
+; Managed by Ansible (site.yml, couchdb). Manual edits will be overwritten.
+;
+; What Obsidian's Self-hosted LiveSync plugin needs from CouchDB (its
+; docs/setup_own_server.md), plus a fixed server uuid. Mounted read-only into
+; local.d. CouchDB writes changes made at runtime to docker.ini next to this
+; file, inside the container, and a recreated container starts without it --
+; so every setting that must last belongs here.
+
+[couchdb]
+; CouchDB makes one up on first start and stores it in docker.ini, so every
+; new container (each update) would get another. Fixed per host instead.
+uuid = {{ (inventory_hostname ~ '-couchdb') | hash('md5') }}
+single_node = true
+max_document_size = 50000000
+
+; One node, so one copy of each database (the default of 3 makes every
+; database creation log an error).
+[cluster]
+n = 1
+
+[chttpd]
+; No anonymous access to anything...
+require_valid_user = true
+; ...except /_up, the health check the weekly update run uses.
+require_valid_user_except_for_up = true
+max_http_request_size = 4294967296
+enable_cors = true
+
+[chttpd_auth]
+require_valid_user = true
+authentication_redirect = /_utils/session.html
+
+[httpd]
+WWW-Authenticate = Basic realm="couchdb"
+
+; The Obsidian apps: desktop (app://obsidian.md), iOS and Android
+; (capacitor://localhost, http://localhost).
+[cors]
+origins = app://obsidian.md,capacitor://localhost,http://localhost
+credentials = true
+headers = accept, authorization, content-type, origin, referer
+methods = GET,PUT,POST,HEAD,DELETE
+max_age = 3600

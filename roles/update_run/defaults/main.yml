@@ -1,0 +1,123 @@
+---
+# Weekly safe-update run and daily watchdog, both running on the server itself
+# as the service user. See roles/update_run/README.md.
+
+update_run_schedule: "Mon *-*-* 05:15:00"
+# Hourly: it is silent while the monitoring stack's heartbeat is there, and
+# speaks only when the set of problems changes.
+update_run_watchdog_schedule: "*-*-* *:07:00"
+
+# Where the watchdog looks for the monitoring heartbeat (empty: no monitoring,
+# the watchdog then does its own checks every time).
+update_run_alertmanager_url: "http://127.0.0.1:{{ monitoring_alertmanager_port }}"
+
+update_run_repo: "https://github.com/TravisPasta/homelab.git"
+update_run_github_repo: "TravisPasta/homelab"
+update_run_branch: main
+
+# The server runs exactly the Ansible the desktop runs (WSL), from a venv.
+update_run_ansible_core_version: "2.21.5"
+update_run_podman_collection_version: "1.20.2"
+
+update_run_home: "{{ ansible_facts.env.HOME }}"
+update_run_dir: "{{ update_run_home }}/.local/share/tserver-update"
+update_run_config_dir: "{{ update_run_home }}/.config/tserver-update"
+update_run_state_dir: "{{ update_run_home }}/.local/state/tserver-update"
+update_run_bin_dir: "{{ update_run_home }}/.local/bin"
+update_run_lib_dir: "{{ update_run_home }}/.local/lib/tserver-update"
+
+# Pre-update snapshots of the stateful services; the newest N per service are
+# kept. On the second drive, away from the data they protect.
+update_run_snapshot_dir: "{{ media_root_secondary }}/preupgrade/auto"
+update_run_snapshot_keep: 2
+
+# Watchdog thresholds.
+update_run_disks: "{{ ['/'] + ([media_root, media_root_secondary] if has_external_drives else []) }}"
+update_run_disk_warn_percent: 90
+# The backup runs every second night, so two days plus slack.
+update_run_backup_max_age_hours: 60
+
+
+# The only vault values the server-side Ansible runs need: the secrets of the
+# services below. Everything else in the vault never reaches the server's
+# checkout (vault.yml is left out of it).
+update_run_ansible_secrets:
+  - vault_copyparty_password
+  - vault_renovate_github_token
+  - vault_hedgedoc_db_password
+  - vault_hedgedoc_session_secret
+  - vault_couchdb_admin_password
+  - vault_couchdb_secret
+  - vault_immich_db_password
+  - vault_tserver_telegram_token
+  - vault_tserver_telegram_chat_id
+  - vault_grafana_admin_password
+
+# Services the run may deploy, in this order. Only Ansible-managed ones with a
+# `# renovate:` pin belong here.
+#   kind: job (runs and exits), copyparty, vaultwarden, hedgedoc, couchdb, immich,
+#   jellyfin, homeassistant, grafana, metrics (reports its version as
+#   <api>_build_info on /metrics; no snapshot) --
+#   decides the snapshot and the health check. data: the data dir, or the
+#   Jellyfin config volume. api, by kind: metrics the <api>_build_info prefix, couchdb the database the health check must
+#   open (required: without it the check fails). port: the host port
+#   the health check talks to on 127.0.0.1 (or the LAN IP for copyparty).
+update_run_services:
+  - { name: renovate, var: renovate_version, tag: renovate,
+      image: docker.io/renovate/renovate, kind: job }
+  - { name: copyparty, var: copyparty_version, tag: copyparty,
+      image: docker.io/copyparty/ac, kind: copyparty, port: "{{ copyparty_port }}" }
+  - { name: vaultwarden, var: vaultwarden_version, tag: vaultwarden,
+      image: docker.io/vaultwarden/server, kind: vaultwarden,
+      port: "{{ vaultwarden_port | split(':') | last }}", data: "{{ vaultwarden_data }}" }
+  # data: the database volume. The snapshot stops the app and hedgedoc-db.
+  - { name: hedgedoc, var: hedgedoc_version, tag: hedgedoc,
+      image: quay.io/hedgedoc/hedgedoc, kind: hedgedoc,
+      port: "{{ hedgedoc_port | split(':') | last }}", data: hedgedoc-db-data }
+  # data: the database volume (every note, end-to-end encrypted). api: the
+  # database the health check must be able to open.
+  - { name: couchdb, var: couchdb_version, tag: couchdb,
+      image: docker.io/library/couchdb, kind: couchdb,
+      port: "{{ couchdb_port | split(':') | last }}", api: "{{ couchdb_database }}",
+      data: couchdb-data }
+  # Last: the biggest. data: the database dir. The snapshot stops server,
+  # machine learning and database; both app images share immich_version.
+  - { name: immich_server, var: immich_version, tag: immich,
+      image: ghcr.io/immich-app/immich-server, kind: immich,
+      port: "{{ immich_port | split(':') | last }}", data: "{{ immich_db_data }}" }
+  - { name: jellyfin, var: jellyfin_version, tag: jellyfin,
+      image: docker.io/jellyfin/jellyfin, kind: jellyfin, port: "{{ jellyfin_port }}",
+      data: jellyfinConfig }
+  # data: the config dir. Its snapshots hold every token and key HA has, so
+  # they stay on the internal disk (see tserver-update, snap_dir).
+  - { name: homeassistant, var: homeassistant_version, tag: homeassistant,
+      image: ghcr.io/home-assistant/home-assistant, kind: homeassistant,
+      port: "{{ homeassistant_port }}", data: "{{ homeassistant_config }}" }
+  # Monitoring last, so a failure there never holds up an app. Its data is
+  # history, not worth a weekly copy: no snapshot, except Grafana's database
+  # (users, preferences; its migrations are one-way).
+  - { name: node-exporter, var: node_exporter_version, tag: node-exporter,
+      image: docker.io/prom/node-exporter, kind: metrics,
+      port: "{{ monitoring_node_exporter_port }}", api: node_exporter }
+  - { name: podman-exporter, var: podman_exporter_version, tag: podman-exporter,
+      image: quay.io/navidys/prometheus-podman-exporter, kind: metrics,
+      port: "{{ monitoring_podman_exporter_port }}", api: prometheus_podman_exporter }
+  - { name: blackbox-exporter, var: blackbox_exporter_version, tag: blackbox-exporter,
+      image: docker.io/prom/blackbox-exporter, kind: metrics,
+      port: "{{ monitoring_blackbox_port }}", api: blackbox_exporter }
+  - { name: alloy, var: alloy_version, tag: alloy,
+      image: docker.io/grafana/alloy, kind: metrics,
+      port: "{{ monitoring_alloy_port }}", api: alloy }
+  - { name: loki, var: loki_version, tag: loki,
+      image: docker.io/grafana/loki, kind: metrics,
+      port: "{{ monitoring_loki_port }}", api: loki }
+  - { name: alertmanager, var: alertmanager_version, tag: alertmanager,
+      image: docker.io/prom/alertmanager, kind: metrics,
+      port: "{{ monitoring_alertmanager_port }}", api: alertmanager }
+  - { name: prometheus, var: prometheus_version, tag: prometheus,
+      image: docker.io/prom/prometheus, kind: metrics,
+      port: "{{ monitoring_prometheus_port }}", api: prometheus }
+  # data: the database volume.
+  - { name: grafana, var: grafana_version, tag: grafana,
+      image: docker.io/grafana/grafana, kind: grafana,
+      port: "{{ monitoring_grafana_port }}", data: grafana-data }
