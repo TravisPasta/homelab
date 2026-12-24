@@ -1,7 +1,7 @@
 # homelab
 
 Ansible for my home server: one small office PC that runs about twenty
-services (photos, passwords, notes, media, home automation and my website).
+services (photos, passwords, notes, media, home automation and my websites).
 One idempotent playbook builds the server from a blank disk and keeps it
 maintained. Updates arrive and are deployed without me watching, and they
 roll back by themselves when something breaks.
@@ -60,6 +60,7 @@ How a new version reaches the server:
 | Service | Notes |
 |---|---|
 | Website | Built on the server from a pinned git tag of its repository ([`image_build`](roles/image_build)) |
+| Visit waitlist | Family and friends say when they want to visit. One image, two containers: a public form behind a shared password, and a view of all entries with a login per host. Entries are confirmed from Telegram; too many wrong passwords lock an address or username until a host lifts it there |
 | Immich | Photos; four units on one network, database and Valkey pinned by digest |
 | Vaultwarden | Passwords; localhost only, behind Caddy; admin page and sign-ups off, the latter checked against the running server on every manual converge |
 | HedgeDoc + Postgres | Notes; the app restarts with its database; no guest notes or registration, accounts are created on the server |

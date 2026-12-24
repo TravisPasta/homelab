@@ -16,6 +16,18 @@ vault_self_website_deploy_key: |
   <deploy key>
   -----END OPENSSH PRIVATE KEY-----
 
+# Visit waitlist: its own deploy key, Argon2id hashes of the shared guest
+# password and of each host's (one string, separated by spaces), and a
+# Telegram bot of its own with the hosts' chat IDs, also separated by spaces.
+vault_visit_deploy_key: |
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  <deploy key>
+  -----END OPENSSH PRIVATE KEY-----
+vault_visit_guest_password_hash: "<argon2id hash>"
+vault_visit_host_users: "<name>=<argon2id hash> <name>=<argon2id hash>"
+vault_visit_telegram_bot_token: "<bot token>"
+vault_visit_telegram_chat_ids: "<chat id> <chat id>"
+
 # copyparty's one login.
 vault_copyparty_password: "<random>"
 

@@ -103,5 +103,5 @@ Logs: `~/.local/state/tserver-update/logs/` (eight weeks).
 
 ## Not covered
 
-The website (built from a git tag, not watched by Renovate), the database images, and apt (security updates
+The website and the visit waitlist (built from git tags, not watched by Renovate), the database images, and apt (security updates
 install themselves via unattended-upgrades; the rest is listed).
