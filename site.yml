@@ -44,6 +44,91 @@
         rc_restart_policy: always
       tags: [website, self-website]
 
+    # --- Visit waitlist ----------------------------------------------------
+    # Family and friends say roughly when they want to visit. A small Flask
+    # app, built from a release tag like the website. One image, two
+    # containers, one SQLite file in the visit-data volume:
+    #
+    # - visit: the guest app. One shared password, the form, and a private edit
+    #   link per entry. Its Caddy vhost must not have an access log: the edit
+    #   links carry their secret in the URL.
+    # - visit-host: everyone's entries, with one login per host. The app locks
+    #   out addresses and usernames after too many wrong passwords; a host
+    #   lifts a lock with a button in Telegram.
+    #
+    # Both are public behind Caddy and listen on localhost only.
+    # VISIT_TRUST_PROXY makes them count wrong passwords by the real address;
+    # without it every visitor would have Caddy's, and one bot would lock
+    # everyone out.
+    #
+    # The guest app has no page that lists entries, but both containers read the
+    # same database: whoever fully took over the guest one could read it too.
+    # The volume is shared, hence :z (shared SELinux label), not :Z.
+    #
+    # The host logins are one string, "name=hash name=hash", and not a dict: the
+    # update run puts a placeholder string in place of each secret its checkout
+    # lacks, and Ansible evaluates every role's arguments even under --tags.
+    - role: image_build
+      vars:
+        ib_name: visit
+        ib_repo: "git@github.com:TravisPasta/visit.git"
+        ib_version: "{{ visit_version }}"
+        ib_dest: "{{ ansible_facts.env.HOME }}/websites/visit"
+        ib_deploy_key: "{{ vault_visit_deploy_key }}"
+      tags: [visit]
+
+    - role: rootless_container
+      vars:
+        rc_name: visit
+        rc_image: "localhost/visit:{{ visit_version }}"
+        rc_ports: ["{{ visit_port }}:8000"]
+        rc_autoupdate: false
+        rc_restart_policy: always
+        rc_environment:
+          VISIT_TRUST_PROXY: "true"
+          VISIT_HOST_NAME: "{{ visit_host_name }}"
+        rc_secret_environment:
+          VISIT_GUEST_PASSWORD_HASH: "{{ vault_visit_guest_password_hash }}"
+          VISIT_TELEGRAM_BOT_TOKEN: "{{ vault_visit_telegram_bot_token }}"
+          VISIT_TELEGRAM_CHAT_IDS: "{{ vault_visit_telegram_chat_ids }}"
+        rc_volumes:
+          - ["visit-data", "/data:z"]
+        rc_podman_args:
+          - "ReadOnly=true"
+          - "DropCapability=ALL"
+          - "NoNewPrivileges=true"
+          - "PodmanArgs=--stop-timeout=15"
+      tags: [visit]
+
+    - role: rootless_container
+      vars:
+        rc_name: visit-host
+        rc_image: "localhost/visit:{{ visit_version }}"
+        rc_ports: ["{{ visit_host_port }}:8000"]
+        rc_autoupdate: false
+        rc_restart_policy: always
+        rc_environment:
+          VISIT_TRUST_PROXY: "true"
+          VISIT_HOST_NAME: "{{ visit_host_name }}"
+        rc_secret_environment:
+          VISIT_HOST_USERS: "{{ vault_visit_host_users }}"
+          # For the buttons in the messages. The app asks Telegram for presses
+          # (long polling), so nothing new is reachable from outside.
+          VISIT_TELEGRAM_BOT_TOKEN: "{{ vault_visit_telegram_bot_token }}"
+          VISIT_TELEGRAM_CHAT_IDS: "{{ vault_visit_telegram_chat_ids }}"
+        rc_volumes:
+          - ["visit-data", "/data:z"]
+        rc_podman_args:
+          - "Exec=serve host"
+          - "ReadOnly=true"
+          - "DropCapability=ALL"
+          - "NoNewPrivileges=true"
+          - "PodmanArgs=--stop-timeout=15"
+        # Start after the guest app, so the two never create the volume at once.
+        rc_unit_args:
+          - "Wants=visit.service"
+          - "After=visit.service"
+      tags: [visit]
 
     # --- Jellyfin ----------------------------------------------------------
     # Config and cache live in NAMED PODMAN VOLUMES, not bind mounts. They are

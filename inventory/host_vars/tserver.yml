@@ -46,6 +46,14 @@ ddns_domains:
 # Caddy vhost (example.com -> 0.0.0.0:10010) needs no change at all.
 self_website_port: 10010
 
+# --- Visit waitlist ---------------------------------------------------------
+# Both localhost only; Caddy is their one client: visit.example.com -> 10013
+# (guests), host.visit.example.com -> 10014 (hosts).
+visit_port: "127.0.0.1:10013"
+visit_host_port: "127.0.0.1:10014"
+# The name the pages show.
+visit_host_name: "Alex"
+
 # --- Jellyfin ---------------------------------------------------------------
 # Caddy (jelly.example.com) proxies to it.
 jellyfin_port: "8096"
@@ -121,6 +129,10 @@ monitoring_probe_urls:
   - https://bitwarden.example.com/
   - https://jelly.example.com/
   - https://home.example.com/
+  # /healthz also reads the database, and it still answers when the host login
+  # has locked the home address, which the probe shares.
+  - https://visit.example.com/healthz
+  - https://host.visit.example.com/healthz
 
 # --- Home Assistant -------------------------------------------------------------
 # Rootless since 2026-11-01 (was root podman, --privileged). Host networking,

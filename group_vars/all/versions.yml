@@ -16,6 +16,10 @@
 # Rolling back is setting it to the previous value -- old image tags are kept.
 self_website_version: "v1.2"
 
+# --- Visit waitlist ---------------------------------------------------------
+# A release tag of TravisPasta/visit; one image for both containers.
+visit_version: "v1.2"
+
 # --- copyparty (file server over the external drives) -----------------------
 # Pinned, because copyparty ships security fixes often and
 # a pin is the only way to know which ones are live: check the control panel's

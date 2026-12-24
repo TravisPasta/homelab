@@ -79,6 +79,11 @@ Single service: `--tags <name>`. Groups: `--tags website` / `--tags media`.
 - [ ] `--tags self-website` check, then apply
 - [ ] <https://example.com> → 200 (`/play` 301→`/play/` is normal nginx)
 
+## visit
+
+- [ ] `--tags visit` check, then apply; the hosts have to sign in again
+- [ ] <https://visit.example.com/healthz> and <https://host.visit.example.com/healthz> → 200
+
 # Media Stack
 
 ## jellyfin
